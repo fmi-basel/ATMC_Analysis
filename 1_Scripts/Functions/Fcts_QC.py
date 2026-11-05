@@ -52,6 +52,11 @@ def normalize_groups(adata, group_by, control=None, transform_features=None, tra
     Yeo-Johnson, its parameters in adata.uns["transform_params"]. With "auto", the skewness table
     is stored in adata.uns["skewness"].
 
+    Layers: "z_scaled" = (x - mean) / SD; "robust_scaled" = (x - median) / (IQR / 1.349), also
+    in SD units but not inflated by a few extreme control cells (falls back to the SD where the
+    IQR is 0); "minmax_scaled" = (x - min) / (max - min). All are fitted on the control cells of
+    each group.
+
     Notes:
     - Cells with NaN in a feature are ignored when fitting scalers for that feature,
       but are NOT dropped. Each feature is scaled independently using its own
@@ -188,16 +193,18 @@ def normalize_groups(adata, group_by, control=None, transform_features=None, tra
                 minmax_params.append((np.nan, 1.0))
                 continue
 
-            # RobustScaler: center = median, scale = IQR
-            center = np.median(valid)
-            q75, q25 = np.percentile(valid, [75, 25])
-            iqr = q75 - q25
-            robust_params.append((center, iqr if iqr != 0 else 1.0))
-
             # StandardScaler: mean, std
             mu    = valid.mean()
             sigma = valid.std()
             z_params.append((mu, sigma if sigma != 0 else 1.0))
+
+            # Robust: center = median, scale = IQR / 1.349 (the IQR of a normal distribution is
+            # 1.349 SD, so values are in SD units like z_scaled). Discrete or mostly-zero features
+            # can have an IQR of 0; they fall back to the SD
+            center = np.median(valid)
+            q75, q25 = np.percentile(valid, [75, 25])
+            robust_scale = (q75 - q25) / 1.349
+            robust_params.append((center, robust_scale if robust_scale > 0 else z_params[-1][1]))
 
             # MinMaxScaler: min, range
             vmin, vmax = valid.min(), valid.max()
@@ -737,7 +744,8 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
     A well is flagged if
     - it has no organoids (wells listed in adata.uns["Outgrowth_DF"] by calculate_outgrowth),
     - its organoid count deviates from the other wells of its condition (|z| >= z_threshold;
-      log counts, relative to the plate's well-to-well variation). The counts come from
+      log counts, relative to the plate's well-to-well variation). A deviating well is left out
+      of the reference of its replicates, so they are not flagged in turn. The counts come from
       adata.uns["Outgrowth_DF"], so organoids removed as cut off in 2_Filtering still count;
       without it, the organoids in adata are counted,
     - a staining is much dimmer than in the other wells of its condition (stain dropout:
@@ -806,14 +814,14 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
     z = _deviation_scores(delta, var)
 
     wells = _well_table(adata, plate, well, condition, plate_col, well_col, control)
-    wells["count_z"] = _count_scores(wells)
+    wells["count_z"] = _count_scores(wells, z_threshold)
     assessed = z.notna().sum(axis=1)
     dropout = (z[intensity_features] <= -z_threshold) & (delta[intensity_features] <= dropout_delta)
     wells = wells.join(pd.DataFrame({
         "features_assessed": assessed,
         "deviating_fraction": (z.abs() >= z_threshold).sum(axis=1) / assessed.where(assessed > 0),
         "stain_dropout": [", ".join(f"{f} (d={delta.at[i, f]:+.2f})" for f in dropout.columns[row])
-                          for i, row in zip(dropout.index, dropout.to_numpy())],
+                          for i, row in zip(dropout.index, dropout.to_numpy(dtype=bool))],
         "top_features": _top_features(z, delta),
     }, index=z.index))
     wells["features_assessed"] = wells["features_assessed"].fillna(0).astype(int)
@@ -869,7 +877,7 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
 
 
 def _condition_labels(obs, condition_cols):
-    """One label per cell joining its condition columns, e.g. "Ctrl | UC_H | AB1 | Day7"."""
+    """One label per cell joining its condition columns, e.g. "Ctrl | LINE_A | AB1 | T1"."""
     if not condition_cols:
         return np.full(len(obs), "all")
     labels = obs[condition_cols[0]].astype(str)
@@ -944,22 +952,37 @@ def _well_table(adata, plate, well, condition, plate_col, well_col, control, war
     return wells.sort_index()
 
 
-def _count_scores(wells):
+def _count_scores(wells, z_threshold):
     """
     Robust z of each well's log organoid count against the median of the other wells of its
-    plate x condition, scaled by the plate's well-to-well spread (MAD).
+    plate x condition, scaled by the plate's well-to-well spread (MAD over the plate of each
+    well's difference to the median of all other wells of its condition).
+
+    Only the other wells that agree with the median of their condition (|z| < z_threshold) are
+    used as reference, so a deviating well does not pull the reference of its replicates: with 3
+    wells, the median of the 2 others is their mean, and next to a well with few organoids its
+    normal replicates would look high. If no other well agrees (2 wells, or no majority, e.g. 2
+    high and 2 low wells), all other wells are used.
     """
-    residual = pd.Series(np.nan, index=wells.index)
+    log_n = np.log1p(wells["n_organoids"].astype(float))
     with_organoids = wells[(wells["n_organoids"] > 0) & (wells["condition"] != "unknown")]
-    for _, group in with_organoids.groupby([with_organoids.index.get_level_values("plate"), "condition"]):
-        if len(group) < 2:
-            continue
-        log_n = np.log1p(group["n_organoids"].to_numpy(dtype=float))
-        others = [np.median(np.delete(log_n, i)) for i in range(len(log_n))]
-        residual.loc[group.index] = log_n - others
+    groups = [group.index for _, group in
+              with_organoids.groupby([with_organoids.index.get_level_values("plate"), "condition"]) if len(group) >= 2]
+    residual = pd.Series(np.nan, index=wells.index)
+    for index in groups:
+        values = log_n.loc[index].to_numpy()
+        residual.loc[index] = values - [np.median(np.delete(values, i)) for i in range(len(values))]
     by_plate = residual.index.get_level_values("plate")
     spread = (residual - residual.groupby(by_plate).transform("median")).abs().groupby(by_plate).transform("median")
-    return residual / (spread * 1.4826).where(spread > 0)
+    scale = (spread * 1.4826).where(spread > 0)
+
+    for index in groups:
+        values = log_n.loc[index].to_numpy()
+        agree = np.abs(values - np.median(values)) < z_threshold * scale.loc[index].to_numpy()
+        reference = [np.delete(values, i)[np.delete(agree, i)] if np.delete(agree, i).any() else np.delete(values, i)
+                     for i in range(len(values))]
+        residual.loc[index] = values - [np.median(r) for r in reference]
+    return residual / scale
 
 
 def _top_features(z, delta, n=3):

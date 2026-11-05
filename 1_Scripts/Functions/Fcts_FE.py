@@ -9,6 +9,7 @@ from natsort import natsorted
 from skan import Skeleton, summarize
 from IPython.display import display
 import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
 from scipy.ndimage import label, mean as ndi_mean
 import seaborn as sns
 import pandas as pd
@@ -681,9 +682,15 @@ def pad_to_aspect_ratio(image, target_aspect_ratio = 1.0):
     return padded_image
 
 
+def _staining_in_well(staining, stainings, experiment_setup, bc, well):
+    """Return True if staining ('R#__MARKER') is imaged in the antibody mix of this well."""
+    round_str, marker = staining.split("__", 1)
+    return marker in get_stains_for_round(stainings, experiment_setup[bc][well][1], round_str[1:])
+
+
 def test_skeletonization(barcodes, stainings, experiment_setup, ome_zarrs_dict, ome_zarr_df, table_name, label_name, pyramid_level=0,
                         n=5, seed=0, sigma_skeleton=3, n_angle_determination=50, radius_multiplier=0.5,
-                        segmentation_round=0):
+                        segmentation_round=0, staining=None, staining_cmap="magma", staining_range=None):
     """
     Test the skeletonization process on a set of randomly seletected organoid masks and generate visualizations.
 
@@ -699,11 +706,41 @@ def test_skeletonization(barcodes, stainings, experiment_setup, ome_zarrs_dict, 
     - sigma_skeleton (int): Sigma parameter for gaussian blurring before skeletonization.
     - n_angle_determination (int): Number of pixels used to determine angles of skeleton endpoints.
     - radius_multiplier (float): Multiplier for the radius in max inscribed circle calculation. The lower the multiplier, the more sensitive the algorithm for smaller crypts.
+    - staining (str or None): Staining to show below each mask with the crypt skeleton, the crypt-free circle
+      and the organoid outline drawn on top, formatted as 'R#__MARKER' (e.g. 'R0__DAPI'). The staining is
+      shown inside the organoid mask only. Only organoids from wells imaged for this staining are sampled.
+      None shows the masks only.
+    - staining_cmap (str): Colormap for the staining. The overlays are cyan, green and white, so a colormap
+      without those hues (e.g. 'magma', 'inferno') keeps them visible.
+    - staining_range (list or None): [min, max] intensity range for the staining. None uses the 1st and
+      99th percentile inside each organoid, which is not comparable between organoids.
     """
+    if staining is not None:
+        available = natsorted({
+            f"R{round_id}__{stain}"
+            for mix in stainings.values() if isinstance(mix, dict)
+            for round_id, stains in mix.items()
+            for stain in stains if stain
+        })
+        if not available:
+            raise ValueError("Showing a staining needs a round-aware StainingLayout (with a 'Round' column).")
+        if staining not in available:
+            raise ValueError(f"staining '{staining}' not found in any antibody mix. "
+                             f"Expected 'R#__MARKER', available: {available}")
+        if staining_range is not None and not staining_range[0] < staining_range[1]:
+            raise ValueError(f"staining_range must be [min, max] with min < max, got {staining_range}.")
+        plt.get_cmap(staining_cmap) # Fail on an unknown colormap before any image is loaded
+
     random.seed(seed)
     for barcode in barcodes:
         masks_lst = ome_zarr_df[ome_zarr_df["Barcode"] == barcode]["UID"].tolist()
-        sampled_masks = []
+        if staining is not None:
+            masks_lst = [uid for uid in masks_lst
+                         if _staining_in_well(staining, stainings, experiment_setup, *uid.rsplit("-", 2)[:2])]
+            if not masks_lst:
+                print(f"{barcode}: no well contains staining '{staining}', skipping plate.")
+                continue
+        sampled_masks = {}
         n_attempts = 0
         while len(sampled_masks) < n and n_attempts < 5*n:
             mask_candidate = random.choice(masks_lst)
@@ -713,25 +750,34 @@ def test_skeletonization(barcodes, stainings, experiment_setup, ome_zarrs_dict, 
                 n_attempts += 1
                 continue
             staining_dummy = f"R{segmentation_round}__{stain0}"
-            _, mask_img = load_img_mask_by_UID(mask_candidate, stainings, experiment_setup, ome_zarrs_dict, table_name, label_name,
-                                               pyramid_level, staining_dummy, segmentation_round=segmentation_round)
+            try:
+                stain_img, mask_img = load_img_mask_by_UID(mask_candidate, stainings, experiment_setup, ome_zarrs_dict, table_name,
+                                                           label_name, pyramid_level, staining or staining_dummy,
+                                                           segmentation_round=segmentation_round)
+            except KeyError:
+                # The round of the selected staining is not necessarily imaged in every well
+                if staining is None:
+                    raise
+                n_attempts += 1
+                continue
             if np.max(measure.label(mask_img.astype(bool))) == 1:
                 if mask_candidate not in sampled_masks:
-                    sampled_masks.append(mask_candidate)
+                    sampled_masks[mask_candidate] = (stain_img, mask_img)
             n_attempts += 1
 
         well_names = ome_zarrs_dict[barcode].get_names()
         ncols = max(len(sampled_masks), 1)
-        fig, axarr = plt.subplots(1, ncols, figsize=(5*ncols, 8), squeeze=False)
-        plt.suptitle(barcode, fontsize=20)
+        nrows = 1 if staining is None else 2
+        fig, axarr = plt.subplots(nrows, ncols, figsize=(5*ncols, 1.5 + 6*nrows), squeeze=False, layout="constrained")
+        if staining is None:
+            plt.suptitle(barcode, fontsize=20)
+        else:
+            plt.suptitle(f"{barcode} - {staining}\ncyan: crypt skeleton, green: crypt-free circle, white: organoid outline",
+                         fontsize=20)
 
-        for i, mask in enumerate(sampled_masks):
+        for i, (mask, (stain_img, image)) in enumerate(sampled_masks.items()):
             bc, well_id, obj_id = mask.rsplit("-", 2)
-            staining_dummy = f"R{segmentation_round}__" + first_stain_for_round(
-                stainings, experiment_setup[bc][well_id][1], segmentation_round)
             spacing = ome_zarrs_dict[barcode][well_names.index(well_id)].get_scale(pyramid_level)[-1]
-            _, image = load_img_mask_by_UID(mask, stainings, experiment_setup, ome_zarrs_dict, table_name, label_name,
-                                               pyramid_level, staining_dummy, segmentation_round=segmentation_round)
             # Binarise before narrowing the dtype: astype(uint8) on a uint16 label image
             # wraps ids that are multiples of 256 to 0, blanking those objects.
             image = (np.asarray(image) != 0).astype(np.uint8) * 255
@@ -741,14 +787,35 @@ def test_skeletonization(barcodes, stainings, experiment_setup, ome_zarrs_dict, 
             image_plot[skeleton.astype(bool)] = 0
             img_plot = cv2.circle(image_plot, tuple(center), int(radius*radius_multiplier), 0) # Draw max inscribed circle
             img_plot = pad_to_aspect_ratio(img_plot)
-            axes = np.atleast_1d(axarr[0])
-            ax = axes[i]
-            ax.imshow(img_plot, cmap=plt.cm.gray, aspect="auto")
+            ax = axarr[0, i]
+            ax.imshow(img_plot, cmap=plt.cm.gray)
             ax.set_axis_off()
             ax.set_title(
                 f"{well_id} - {obj_id}\nNumber of crypts: {crypt_count}\nCrypt length: {int(crypt_length_total)} µm\nLongest crypt: {int(longest_crypt)} µm",
                 fontsize=12)
-        plt.tight_layout()
+
+            if staining is not None:
+                # Lines ~1/250 of the crop wide, i.e. about 2 screen pixels on a 5 inch panel at any organoid size
+                thickness = max(1, int(round(max(image.shape) / 250)))
+                crypts = cv2.dilate(skeleton.astype(np.uint8), np.ones((thickness, thickness), np.uint8))
+                circle = cv2.circle(np.zeros_like(image), tuple(center), int(radius*radius_multiplier), 1, thickness)
+                # Outline as a ring just outside the mask, where the staining is zero, so it never covers stained pixels
+                outline = cv2.dilate(image, np.ones((2*thickness + 1, 2*thickness + 1), np.uint8)) & ~image
+                if staining_range is None:
+                    # Leave out the edge pixels, which mix in background at higher pyramid levels
+                    inner = cv2.erode(image, np.ones((3, 3), np.uint8)).astype(bool)
+                    vmin, vmax = np.percentile(stain_img[inner if inner.any() else image.astype(bool)], [1, 99])
+                else:
+                    vmin, vmax = staining_range
+                ax = axarr[1, i]
+                ax.imshow(pad_to_aspect_ratio(stain_img), cmap=staining_cmap, vmin=vmin, vmax=vmax)
+                for layer, color in [(outline, "white"), (circle, "lime"), (crypts, "cyan")]:
+                    layer = pad_to_aspect_ratio(layer.astype(np.uint8))
+                    ax.imshow(np.ma.masked_where(layer == 0, layer), cmap=ListedColormap([color]), interpolation="nearest")
+                ax.set_axis_off()
+
+        for ax in axarr[:, len(sampled_masks):].ravel():
+            ax.set_axis_off()
         plt.show()
 
 

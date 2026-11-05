@@ -6,8 +6,6 @@ from typing import Optional, Union
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.cluster import KMeans
-from sklearn.preprocessing import MinMaxScaler
-from pyslingshot import Slingshot
 
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -23,7 +21,7 @@ from Functions.Fcts_Plotting import save_fig
 
 """
 ***
-TRAJECTORY / DIMRED / CLUSTERING FUNCTIONS
+DIMRED / CLUSTERING FUNCTIONS
 ***
 """
 
@@ -331,6 +329,7 @@ def compute_PCA(
     number_components=20,
     dimred_feats=None,
     representation=None,
+    clip=None,
     palette="magma",
     save_plot=False,
     dot_size=5,
@@ -345,7 +344,10 @@ def compute_PCA(
       (categorical hue) or a var name (continuous colour map).
     - number_components (int): Number of principal components to compute.
     - dimred_feats (list of str or None): Features to run PCA on; None uses all of them.
-    - representation (str or None): Key in ad.layers to use instead of ad.X (e.g. "z_scaled").
+    - representation (str or None): Key in ad.layers to use instead of ad.X (e.g. "robust_scaled").
+    - clip (float or None): Clip the values to [-clip, clip] before the PCA, e.g. 10 for a scaled
+      layer (SD units). PCA maximizes variance, so a few extreme organoids in one feature can
+      otherwise take over a component. None: no clipping.
     - palette (str): Colour map for continuous features.
     - save_plot (bool): Save the figures to ad.uns["plot_dir"].
     - dot_size (float), alpha (float): Scatter point size and opacity.
@@ -376,6 +378,13 @@ def compute_PCA(
     )
 
     _check_finite_matrix(data, "Input data contains non-finite values. Please preprocess or filter before PCA.")
+
+    if clip is not None:
+        data = _as_dense_array(data)
+        clipped = np.abs(data) > clip
+        print(f"Clipped {clipped.sum()} values ({clipped.mean():.2%}) in {clipped.any(axis=0).sum()} of "
+              f"{data.shape[1]} features to ±{clip:g} before the PCA.")
+        ad_pca.X = np.clip(data, -clip, clip)
 
     ad_pca.obsm.pop("X_pca", None)
     ad_pca.uns.pop("pca", None)
@@ -1009,6 +1018,168 @@ def compute_tSNE(
     return ad
 
 
+_EMBEDDING_KEYS = {"pca": "X_pca", "umap": "X_umap", "tsne": "X_tsne", "dc": "X_diffmap", "diffmap": "X_diffmap"}
+_EMBEDDING_LABELS = {"X_pca": "PC", "X_umap": "UMAP", "X_tsne": "tSNE", "X_diffmap": "DC"}
+
+
+def _neighbourhood_correlation(values, neighbours):
+    """Correlation of each object's rank with the mean rank of its neighbours (~0: scattered, 1: smooth)."""
+    ranks = pd.Series(values).rank().to_numpy()
+    ranks = ranks - np.nanmean(ranks)
+    neighbour_mean = np.nanmean(ranks[neighbours], axis=1)
+    ok = np.isfinite(ranks) & np.isfinite(neighbour_mean)
+    if ok.sum() < 3 or np.nanstd(ranks[ok]) == 0:
+        return np.nan
+    return float(np.corrcoef(ranks[ok], neighbour_mean[ok])[0, 1])
+
+
+def plot_features_on_embedding(
+    ad,
+    basis="umap",
+    features=None,
+    representation=None,
+    components=(1, 2),
+    color_percentiles=(1, 99),
+    sort_by_structure=True,
+    n_neighbors=15,
+    ncols=5,
+    panel_size=2.2,
+    palette="magma",
+    dot_size=5,
+    alpha=0.8,
+    random_state=0,
+    save_plot=False,
+):
+    """Plot a computed embedding once per feature, coloured by that feature, as an ncols x N gallery.
+
+    Meant for checking which features shape the embedding, e.g. a single feature that forms an
+    island or stripe on its own (artificial structure). Each panel has its own colour scale from
+    the color_percentiles of that feature. Points are drawn in random order, so no group of
+    organoids systematically covers another.
+
+    Each panel title shows the neighbourhood correlation: the correlation of each organoid's rank
+    in the feature with the mean rank of its n_neighbors nearest neighbours in the plotted 2D
+    embedding. ~0: the feature is scattered over the embedding; close to 1: it varies smoothly
+    across it, i.e. it shapes the layout. Not defined for categorical obs columns.
+
+    Parameters:
+    - ad (anndata.AnnData): Object with the embedding in .obsm. Not modified.
+    - basis (str): "umap", "pca", "dc"/"diffmap", "tsne" or any 2D+ key in ad.obsm.
+    - features (list of str or None): Var names and/or obs columns (e.g. "Well") to colour by.
+      None: the features kept by select_dimred_features (ad.uns["feature_selection"]).
+    - representation (str or None): Key in ad.layers to take the feature values from, ideally the
+      one the embedding was computed on. None: ad.X.
+    - components (tuple of 2 int): 1-based components to plot, e.g. (3, 4) for PC3/PC4. For the
+      diffusion map the constant first component is skipped, so DC1 is the first informative one
+      (as in compute_DC).
+    - color_percentiles (tuple or None): Percentile range of each feature mapped to the colour
+      map, e.g. (1, 99) or (5, 95); values outside get the end colours. None: min/max.
+    - sort_by_structure (bool): Order panels by neighbourhood correlation, highest first.
+      False: keep the order of features.
+    - n_neighbors (int): Neighbours in the 2D embedding for the neighbourhood correlation.
+    - ncols (int): Panels per row.
+    - panel_size (float): Width and height of one panel in inches.
+    - palette (str): Colour map for continuous features.
+    - dot_size (float), alpha (float): Scatter point size and opacity.
+    - random_state (int): Seed for the drawing order.
+    - save_plot (bool): Save the figure to ad.uns["plot_dir"].
+
+    Returns:
+    - scores (pd.Series): Neighbourhood correlation per feature, in the plotted order.
+    """
+    from sklearn.neighbors import NearestNeighbors
+
+    key = _EMBEDDING_KEYS.get(basis.lower(), basis)
+    if key not in ad.obsm:
+        raise ValueError(f"Embedding '{key}' not found in ad.obsm. Available: {list(ad.obsm.keys())}")
+    if representation is not None and representation not in ad.layers:
+        raise ValueError(f"Representation '{representation}' not found in ad.layers.")
+    color_percentiles = _validate_color_percentiles(color_percentiles)
+
+    if features is None:
+        if "feature_selection" not in ad.uns:
+            raise ValueError("features is None and ad.uns['feature_selection'] is missing; pass features.")
+        selection = ad.uns["feature_selection"]
+        features = list(selection.index[selection["reason"] == "kept"])
+    elif isinstance(features, str):
+        features = [features]
+    missing = [f for f in features if f not in ad.var_names and f not in ad.obs.columns]
+    if missing:
+        raise ValueError(f"Features not found in ad.var_names or ad.obs: {missing}")
+
+    # The first diffusion component is constant, so DC1 is column 1 (as in compute_DC)
+    offset = 1 if key == "X_diffmap" else 0
+    cols = [c - 1 + offset for c in components]
+    emb = _as_dense_array(ad.obsm[key])
+    if len(cols) != 2 or min(cols) < 0 or max(cols) >= emb.shape[1]:
+        raise ValueError(f"components={components} out of range for '{key}' with shape {emb.shape}.")
+    coords = emb[:, cols]
+
+    neighbours = NearestNeighbors(n_neighbors=n_neighbors + 1).fit(coords).kneighbors(coords)[1][:, 1:]
+    values, scores = {}, {}
+    for feat in features:
+        vec, kind = _get_plot_vector(ad, feat, representation=representation)
+        categorical = kind == "obs" and not pd.api.types.is_numeric_dtype(vec)
+        values[feat] = pd.Categorical(vec) if categorical else np.asarray(vec, dtype=float)
+        scores[feat] = np.nan if categorical else _neighbourhood_correlation(values[feat], neighbours)
+    scores = pd.Series(scores, name="neighbourhood_correlation")
+    if sort_by_structure:
+        scores = scores.sort_values(ascending=False, na_position="last")
+
+    ncols = min(ncols, len(scores))
+    nrows = int(np.ceil(len(scores) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(panel_size * ncols, panel_size * nrows + 0.8),
+                             squeeze=False, layout="constrained")
+    order = np.random.default_rng(random_state).permutation(ad.n_obs)
+    cmap = plt.get_cmap(palette).with_extremes(bad="lightgray")
+    label = _EMBEDDING_LABELS.get(key, key)
+
+    for ax, (feat, score) in zip(axes.flat, scores.items()):
+        vec = values[feat]
+        if isinstance(vec, pd.Categorical):
+            n_cat = len(vec.categories)
+            colors = sns.color_palette("tab10" if n_cat <= 10 else "tab20" if n_cat <= 20 else "husl", n_cat)
+            # Missing values have code -1 and get the appended gray
+            point_colors = np.vstack([colors, [0.83, 0.83, 0.83]])[vec.codes[order]]
+            ax.scatter(coords[order, 0], coords[order, 1], c=point_colors, s=dot_size, alpha=alpha,
+                       edgecolor="none", rasterized=True)
+            if n_cat <= 20:
+                handles = [plt.Line2D([], [], marker="o", linestyle="", color=c, markersize=3) for c in colors]
+                # More than 10 entries would cover the points, so they go to the right of the panel
+                place = {"loc": "best"} if n_cat <= 10 else {"loc": "upper left", "bbox_to_anchor": (1.0, 1.0)}
+                ax.legend(handles, [str(c) for c in vec.categories], frameon=False, fontsize=5,
+                          handletextpad=0.1, **place)
+            ax.set_title(feat, fontsize=7)
+        else:
+            vmin, vmax = _compute_color_limits(vec, color_percentiles=color_percentiles)
+            ax.scatter(coords[order, 0], coords[order, 1], c=vec[order], cmap=cmap, vmin=vmin, vmax=vmax,
+                       s=dot_size, alpha=alpha, edgecolor="none", plotnonfinite=True, rasterized=True)
+            ax.set_title(f"{feat}\nr = {score:.2f}", fontsize=7)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_xlabel(f"{label}{components[0]}", fontsize=6, labelpad=1)
+        ax.set_ylabel(f"{label}{components[1]}", fontsize=6, labelpad=1)
+    for ax in axes.flat[len(scores):]:
+        ax.set_axis_off()
+
+    if not all(isinstance(v, pd.Categorical) for v in values.values()):
+        # fraction and pad are relative to the whole grid; keep both a few tenths of an inch for any number of rows
+        grid_height = panel_size * nrows
+        cbar = fig.colorbar(plt.cm.ScalarMappable(norm=plt.Normalize(0, 1), cmap=cmap), ax=axes, location="bottom",
+                            fraction=min(0.15, 0.4 / grid_height), pad=min(0.05, 0.15 / grid_height),
+                            shrink=0.3, aspect=40)
+        cbar.set_ticks([0, 1], labels=["min", "max"] if color_percentiles is None else
+                       [f"≤ p{color_percentiles[0]:g}", f"≥ p{color_percentiles[1]:g}"])
+        cbar.set_label("Feature value (each panel scaled separately)", fontsize=6)
+    fig.suptitle(f"Features on {key} ({representation or 'X'}); r = neighbourhood correlation, "
+                 f"{n_neighbors} neighbours", fontsize=8)
+
+    if save_plot:
+        save_fig(fig, ad.uns["plot_dir"], f"Features_on_{key}", dpi=300)
+    plt.show()
+    return scores
+
+
 def compute_kmeans(
     ad,
     n_clusters,
@@ -1127,8 +1298,9 @@ def compute_phenograph(
     fallback_to_pca=True,
     random_state=0,
     point_size=6,
+    algorithm="leiden",
 ):
-    """Cluster objects with PhenoGraph (Louvain on a kNN graph), optionally for several k.
+    """Cluster objects with PhenoGraph (community detection on a kNN graph), optionally for several k.
 
     Parameters:
     - ad (anndata.AnnData): Input object. Not modified; a copy is returned.
@@ -1138,6 +1310,9 @@ def compute_phenograph(
     - representation (str or None): Key in ad.layers, or in ad.obsm (e.g. "X_pca").
     - clustering_metric (str): Distance metric for the kNN graph.
     - prune, jaccard, min_cluster_size, random_state: Passed through to phenograph.cluster.
+    - algorithm (str): "leiden" gives the same clusters and numbering on every run with the same
+      random_state. "louvain" cannot be seeded in phenograph, so its clusters and their numbering
+      change between runs; names given to cluster numbers then no longer fit.
     - visualize_on, fallback_to_pca, point_size: As in compute_kmeans.
 
     Returns:
@@ -1195,7 +1370,7 @@ def compute_phenograph(
             jaccard=jaccard,
             primary_metric=clustering_metric,
             min_cluster_size=min_cluster_size,
-            cluster_algorithm="louvain",
+            clustering_algo=algorithm,
             n_jobs=-1,
             seed=random_state,
         )
@@ -1210,6 +1385,7 @@ def compute_phenograph(
             x=coords[:, 0],
             y=coords[:, 1],
             hue=labels.astype(str),
+            hue_order=[str(c) for c in np.unique(labels)],
             s=point_size,
             palette="tab20",
             legend=not multi_k,
@@ -1227,143 +1403,133 @@ def compute_phenograph(
     return ad
 
 
+def _cliffs_delta_vs_rest(X, labels):
+    """Cliff's delta of each column between each label and all other rows (NaN rows skipped per column)."""
+    ranks = X.rank().to_numpy()
+    valid = ~np.isnan(ranks)
+    deltas = {}
+    for c in pd.unique(labels):
+        m = (labels == c)[:, None] & valid
+        n1 = m.sum(axis=0)
+        n0 = valid.sum(axis=0) - n1
+        u = np.where(m, ranks, 0).sum(axis=0) - n1 * (n1 + 1) / 2
+        with np.errstate(divide="ignore", invalid="ignore"):
+            deltas[c] = 2 * u / (n1 * n0) - 1
+    return pd.DataFrame(deltas, index=X.columns)
 
-def run_slingshot(
+
+def describe_clusters(
     ad,
-    start_cluster,
-    num_epochs=3,
-    save_plot=False,
     cluster_key="phenograph_labels",
-    visualize_on="X_umap",
-    point_size=15,
-    cmap_pseudotime="magma",
+    features=None,
+    representation=None,
+    condition_cols=("Medium", "Cell_line", "ABs", "Other"),
+    plate_col="Barcode",
+    well_col="Well",
+    n_top=5,
+    save_plot=False,
 ):
-    """Infer lineages and pseudotime over an existing embedding and clustering with Slingshot.
+    """Describe each cluster, as a basis for naming the phenotype it represents.
+
+    1. Feature profile: Cliff's delta of each feature between the organoids of a cluster and all
+       other organoids (-1: all lower, 0: no shift, 1: all higher). The heatmap shows the n_top
+       features with the largest |delta| per cluster.
+    2. Condition makeup: per condition column, the share of the cluster from each level divided by
+       that level's share of all organoids (1: as expected, 4: four times enriched).
+    3. Well spread: the fewest wells that together hold half of the cluster. A cluster from a few
+       wells points to a well artefact rather than a phenotype.
+
+    Ranks are compared across all organoids, so with several plates pass a plate-normalized
+    representation (e.g. "robust_scaled").
 
     Parameters:
-    - ad (anndata.AnnData): Input object. Not modified; a copy is returned.
-    - start_cluster (str or int): Cluster the trajectory starts from - either a label from
-      `cluster_key` or its integer index among the categories.
-    - num_epochs (int): Slingshot fitting iterations.
-    - save_plot (bool): Save the fitting and pseudotime figures to ad.uns["plot_dir"].
-    - cluster_key (str): obs column holding the cluster labels. Every object must be assigned.
-    - visualize_on (str): obsm key of the 2D embedding to fit on.
-    - point_size (float): Scatter point size.
-    - cmap_pseudotime (str): Colour map for the pseudotime plot.
+    - ad (anndata.AnnData): Object with cluster labels in ad.obs[cluster_key]. Not modified.
+    - cluster_key (str): Column in ad.obs with the cluster labels.
+    - features (list of str or None): Var names to profile. None: the features kept by
+      select_dimred_features (ad.uns["feature_selection"]), i.e. the ones the clusters are based on.
+    - representation (str or None): Key in ad.layers to take the values from. None: ad.X.
+    - condition_cols (list of str): Columns in ad.obs whose makeup per cluster is shown.
+    - plate_col, well_col (str): Columns in ad.obs with the plate ID and the well name.
+    - n_top (int): Features per cluster shown in the heatmap.
+    - save_plot (bool): Save the figures to ad.uns["plot_dir"].
 
     Returns:
-    - ad (anndata.AnnData): Copy with "slingshot_pseudotime" (min-max scaled) and one
-      "slingshot_weight_lineage_{i}" column per lineage in .obs, and settings in .uns.
+    - summary (pd.DataFrame): Per cluster: size, top up and down features, enriched condition
+      levels and the well spread.
+    - deltas (pd.DataFrame): Cliff's delta, features x clusters.
     """
-    if visualize_on not in ad.obsm:
-        raise ValueError(f"Embedding '{visualize_on}' not found in ad.obsm.")
-    coords = ad.obsm[visualize_on]
-    if coords.ndim != 2 or coords.shape[1] < 2:
-        raise ValueError(f"ad.obsm['{visualize_on}'] must be 2D with at least 2 columns.")
-    coords_2d = coords[:, :2]
-
     if cluster_key not in ad.obs.columns:
-        raise ValueError(f"cluster_key '{cluster_key}' not found in ad.obs.")
-
-    ad = ad.copy()
-
-    clusters_raw = ad.obs[cluster_key]
-    if isinstance(clusters_raw.dtype, pd.CategoricalDtype):
-        clusters = clusters_raw.copy()
-    else:
-        str_labels = clusters_raw.astype(str)
-        seen_order = list(dict.fromkeys(str_labels))
-        clusters = pd.Series(pd.Categorical(str_labels, categories=seen_order), index=clusters_raw.index)
-
-    categories = list(clusters.cat.categories)
-    cluster_int = clusters.cat.codes.to_numpy()
-    if np.any(cluster_int < 0):
-        raise ValueError("Found missing cluster labels; all cells must have valid cluster assignments.")
-
-    label_to_int = {lab: i for i, lab in enumerate(categories)}
-
-    if isinstance(start_cluster, (int, np.integer)):
-        if 0 <= int(start_cluster) < len(categories):
-            start_node = int(start_cluster)
-        elif str(start_cluster) in label_to_int:
-            start_node = label_to_int[str(start_cluster)]
+        raise ValueError(f"'{cluster_key}' not found in ad.obs.")
+    if features is None:
+        if "feature_selection" in ad.uns:
+            selection = ad.uns["feature_selection"]
+            features = list(selection.index[selection["reason"] == "kept"])
         else:
-            raise ValueError(f"start_cluster={start_cluster} not found among cluster labels or valid indices.")
-    else:
-        start_cluster_str = str(start_cluster)
-        if start_cluster_str not in label_to_int:
-            raise ValueError(f"start_cluster='{start_cluster}' not found among cluster labels {categories}.")
-        start_node = label_to_int[start_cluster_str]
+            features = list(ad.var_names)
+    _validate_dimred_feats(ad, features)
+    if representation is not None and representation not in ad.layers:
+        raise ValueError(f"Representation '{representation}' not found in ad.layers.")
 
-    n = ad.n_obs
-    K = len(categories)
-    part = np.zeros((n, K), dtype=float)
-    part[np.arange(n), cluster_int] = 1.0
+    labels = ad.obs[cluster_key].astype(str).to_numpy()
+    clusters = pd.unique(labels)
+    # PhenoGraph labels organoids outside any cluster as -1
+    clusters = sorted(clusters, key=int) if all(c.lstrip("-").isdigit() for c in clusters) else sorted(clusters)
+    X = ad[:, features].to_df(layer=representation).astype(np.float64)
+    deltas = _cliffs_delta_vs_rest(X, labels)[clusters]
+    sizes = pd.Series(labels).value_counts().reindex(clusters)
 
-    sl = Slingshot(coords_2d, part, start_node=start_node)
+    well = ad.obs[plate_col].astype(str) + "_" + ad.obs[well_col].astype(str)
+    per_well = pd.crosstab(labels, well.to_numpy()).reindex(clusters)
+    wells_for_half = per_well.apply(lambda r: int((r.sort_values(ascending=False).cumsum() < r.sum() / 2).sum() + 1), axis=1)
+    wells_any = (per_well > 0).sum(axis=1)
 
-    fig1, axes = plt.subplots(nrows=2, ncols=2, figsize=(9, 9))
-    fig1.subplots_adjust(top=0.95, wspace=0.15, hspace=0.15)
-    for axis in axes.flat:
-        axis.axis("off")
+    conditions = [c for c in condition_cols if c in ad.obs.columns and ad.obs[c].nunique() > 1]
+    enrichment = {}
+    for col in conditions:
+        observed = pd.crosstab(labels, ad.obs[col].astype(str).to_numpy(), normalize="index").reindex(clusters)
+        enrichment[col] = observed / ad.obs[col].astype(str).value_counts(normalize=True)
 
-    sl.fit(num_epochs=num_epochs, debug_axes=axes)
+    rows = []
+    for c in clusters:
+        d = deltas[c].dropna().sort_values()
+        enriched = [f"{lvl} x{v:.1f}" for col in conditions for lvl, v in enrichment[col].loc[c].items() if v >= 2]
+        rows.append({"cluster": c, "n": int(sizes[c]), "share": round(sizes[c] / len(labels), 3),
+                     "up": ", ".join(f"{f} {v:+.2f}" for f, v in d[::-1].head(3).items() if v > 0),
+                     "down": ", ".join(f"{f} {v:+.2f}" for f, v in d.head(3).items() if v < 0),
+                     "enriched (>=2x)": ", ".join(enriched),
+                     "wells for half": f"{wells_for_half[c]} of {wells_any[c]}"})
+    summary = pd.DataFrame(rows).set_index("cluster")
 
+    shown = list(dict.fromkeys(f for c in clusters for f in deltas[c].abs().dropna().nlargest(n_top).index))
+    col_labels = [f"{c}\nn={sizes[c]}" for c in clusters]
+    fig, ax = plt.subplots(figsize=(1.2 + 0.55 * len(clusters), 1 + 0.16 * len(shown)), layout="constrained")
+    sns.heatmap(deltas.loc[shown], ax=ax, cmap="RdBu_r", vmin=-1, vmax=1, center=0, annot=True, fmt=".1f",
+                annot_kws={"size": 5}, xticklabels=col_labels, cbar_kws={"label": "Cliff's delta vs. other clusters",
+                                                                          "shrink": 0.5})
+    ax.set_xlabel(cluster_key)
+    ax.set_title(f"Cluster profiles: top {n_top} features per cluster")
     if save_plot:
-        save_fig(fig1, ad.uns["plot_dir"], "Trajectory_SlingshotComputation")
+        save_fig(fig, ad.uns["plot_dir"], f"Cluster_profiles_{cluster_key}", dpi=300)
+    plt.show()
 
-    pt = sl.unified_pseudotime
-    if pt is None:
-        raise RuntimeError("Slingshot did not produce unified pseudotime.")
+    if conditions:
+        heights = [len(enrichment[col].columns) for col in conditions]
+        fig, axes = plt.subplots(len(conditions), 1, figsize=(1.2 + 0.55 * len(clusters), 0.6 + 0.18 * sum(heights) + 0.3 * len(conditions)),
+                                 gridspec_kw={"height_ratios": heights}, squeeze=False, layout="constrained")
+        for ax, col in zip(axes[:, 0], conditions):
+            ratio = enrichment[col].T
+            sns.heatmap(np.log2(ratio.clip(lower=1 / 8)), ax=ax, cmap="PuOr_r", vmin=-3, vmax=3, center=0,
+                        annot=ratio.round(1), fmt="g", annot_kws={"size": 5},
+                        xticklabels=col_labels if col == conditions[-1] else False,
+                        cbar_kws={"label": "log2 enrichment", "shrink": 0.8})
+            ax.set_ylabel(col)
+            ax.set_xlabel(cluster_key if col == conditions[-1] else "")
+        axes[0, 0].set_title("Condition makeup: share in cluster / share of all organoids")
+        if save_plot:
+            save_fig(fig, ad.uns["plot_dir"], f"Cluster_conditions_{cluster_key}", dpi=300)
+        plt.show()
 
-    pt_scaled = MinMaxScaler().fit_transform(np.asarray(pt).reshape(-1, 1)).flatten()
-    ad.obs["slingshot_pseudotime"] = pt_scaled
-
-    if getattr(sl, "lineages", None) is None or getattr(sl, "cell_weights", None) is None:
-        raise RuntimeError("Slingshot did not return lineages/cell_weights.")
-
-    n_lineages = len(sl.lineages)
-    weights = np.asarray(sl.cell_weights)
-    if weights.ndim == 1:
-        weights = weights.reshape(-1, 1)
-    if weights.ndim != 2 or weights.shape[1] != n_lineages:
-        raise RuntimeError(
-            f"cell_weights shape {weights.shape} is incompatible with n_lineages={n_lineages}."
-        )
-    for i in range(n_lineages):
-        ad.obs[f"slingshot_weight_lineage_{i}"] = weights[:, i]
-
-    fig2, ax2 = plt.subplots(ncols=1, figsize=(10, 10))
-    fig2.subplots_adjust(top=0.95)
-    ax2.set_title("Pseudotime")
-
-    try:
-        sl.plotter.clusters(ax2, color_mode="pseudotime", s=point_size, cmap=cmap_pseudotime)
-    except Exception:
-        sca = ax2.scatter(
-            coords_2d[:, 0],
-            coords_2d[:, 1],
-            c=pt_scaled,
-            s=point_size,
-            cmap=cmap_pseudotime,
-            edgecolor="none",
-        )
-        fig2.colorbar(sca, ax=ax2, orientation="vertical", pad=0.02)
-
-    ax2.set_axis_off()
-
-    if save_plot:
-        save_fig(fig2, ad.uns["plot_dir"], "Trajectory_SlingshotPseudotime")
-
-    ad.uns["slingshot"] = {
-        "start_cluster": start_cluster,
-        "cluster_key": cluster_key,
-        "visualize_on": visualize_on,
-        "num_epochs": num_epochs,
-        "categories": categories,
-    }
-
-    return ad
+    return summary, deltas
 
 
 def subsample_anndata_geosketch(ad, fraction=0.1, use_rep="X_pca", random_state=0):

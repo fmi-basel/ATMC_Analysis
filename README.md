@@ -15,7 +15,7 @@ The pipeline is organized into a series of Jupyter notebooks, each handling a sp
 | `1b_Match1to1.ipynb` | Matches and merges objects between two runs by centroid proximity (e.g. pairing cells with nuclei). |
 | `2_Filtering.ipynb` | Applies QC gates and outlier removal to the extracted feature tables. |
 | `3_QualityControl.ipynb` | Computes outgrowth, normalizes features per group, and generates plate-bias heatmaps. |
-| `4_DM.ipynb` | Downstream analysis: dimensionality reduction (PCA, diffusion map, UMAP, t-SNE), clustering, and trajectory inference. |
+| `4_DM.ipynb` | Downstream analysis: dimensionality reduction (PCA, diffusion map, UMAP, t-SNE), the features that shape an embedding, clustering, cluster profiles and naming the clusters as phenotypes. Can run on one plate at a time and transfer the phenotype names from an already named plate. |
 | `5_Plotting.ipynb` | Advanced result visualization and figure generation utilities. |
 
 Notebooks 2 → 5 each take the `.h5ad` written by the previous one, so run them in order.
@@ -231,6 +231,10 @@ With the environment activated, run:
 python -m ipykernel install --user --name=ATMC_HCS_Analysis --display-name="ATMC HCS Analysis"
 ```
 
+Then open the notebooks in VS Code or an existing JupyterLab and select the *ATMC HCS Analysis*
+kernel. The environment itself does not include JupyterLab; if you need one, run
+`uvx --from jupyterlab jupyter lab`.
+
 ### 6. Run `1_FeatureExtraction.ipynb`
 
 Set the parameters in the user-input cells, then execute top to bottom.
@@ -281,6 +285,11 @@ sigma_skeleton          # smoothing of the mask before skeletonization
 n_angle_determination   # pixels used to estimate each branch direction
 radius_multiplier       # fraction of the max-inscribed-circle radius treated as crypt-free
 ```
+
+Set `staining` (e.g. `"R0__DAPI"`) in that cell to also see each sampled organoid's staining
+inside its mask, with the crypt skeleton (cyan), the crypt-free circle (green) and the organoid
+outline (white) drawn on top. Only organoids from wells imaged for that staining are sampled;
+`staining_cmap` and `staining_range` control how the staining is displayed.
 
 ---
 

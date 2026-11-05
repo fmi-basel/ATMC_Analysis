@@ -19,3 +19,6 @@ __pycache__/Fct_Base.cpython-312.pyc
 __pycache__/Fcts_Base.cpython-312.pyc
 __pycache__/Fcts_FE.cpython-312.pyc
 __pycache__/Fcts_Plotting.cpython-312.pyc
+__pycache__/
+*.pyc
+.DS_Store
