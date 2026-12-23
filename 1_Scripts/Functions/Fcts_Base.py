@@ -56,13 +56,27 @@ def infer_barcode_folder_map(ad):
         mapping[bc] = "/".join(str(path).rstrip("/").split("/")[:-3])
     return mapping
 
+def open_adata_zarrs(ad):
+    """
+    Open the OME-Zarr plates of the organoids in ad, as returned by extract_ome_zarr_tables.
+
+    The barcode to folder mapping is recovered from ad.obs["PATH"] where possible, falling back to
+    ad.uns["folders"]. Plates of the layout without any organoid in ad are left out: they have no
+    PATH, and no image of them is needed.
+    """
+    setup = ad.uns["experiment_setup"]
+    folders = infer_barcode_folder_map(ad)
+    if folders:
+        setup = {barcode: wells for barcode, wells in setup.items() if barcode in folders}
+    else:
+        folders = ad.uns["folders"]
+    return extract_ome_zarr_tables(setup, ad.uns["source_dir"], folders, ad.uns["table_name"])
+
 def add_zarr_uns(ad):
 
     """Re-open the experiment's OME-Zarr plates and attach them to adata.uns for runtime use.
 
-    The barcode to folder mapping is recovered from ad.obs["PATH"] where possible, falling back
-    to ad.uns["folders"]. The attached handles are not serialisable and are stripped again by
-    save_adata.
+    The attached handles are not serialisable and are stripped again by save_adata.
 
     Parameters:
     - ad (anndata.AnnData): Object carrying the extraction configuration in .uns.
@@ -70,13 +84,8 @@ def add_zarr_uns(ad):
     Returns:
     - ad (anndata.AnnData): The same object, with "ome_zarr_dict" and "ome_zarr_df" in .uns.
     """
-    folder_map = infer_barcode_folder_map(ad)
-    folders = folder_map if folder_map else ad.uns["folders"]
-    ome_zarr_dict, ome_zarr_df =  extract_ome_zarr_tables(ad.uns["experiment_setup"],ad.uns["source_dir"], folders, ad.uns["table_name"])
-
     # Attach in-memory ome_zarr_dict to AnnData .uns (DO NOT save this inside AnnData file!)
-    ad.uns["ome_zarr_dict"] = ome_zarr_dict
-    ad.uns["ome_zarr_df"] = ome_zarr_df
+    ad.uns["ome_zarr_dict"], ad.uns["ome_zarr_df"] = open_adata_zarrs(ad)
     return ad
 
 def load_adata(adata_path, load_zarrs = False):

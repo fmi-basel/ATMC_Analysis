@@ -156,9 +156,13 @@ def make_experiment(source, folder, layout_sheets = ["MediumLayout", "StainingLa
 
             wells = []
             well_labels = []
-            for j in range(head_row+1, head_row+1+expected_rows):
+            block_end = head_row + 1 + expected_rows
+            for j in range(head_row+1, block_end):
                 if j >= nrows: break
                 row = df.iloc[j, :]
+                if any(str(v).strip() == "Barcode:" for v in row):  # shorter block: the next plate starts here
+                    block_end = j
+                    break
                 rlab = None
                 for offset in [grid_start_col-1, grid_start_col-2, 2, 1]:
                     if 0 <= offset < ncols:
@@ -178,7 +182,7 @@ def make_experiment(source, folder, layout_sheets = ["MediumLayout", "StainingLa
                     index=well_labels,
                     columns=[f"{i:02d}" for i in range(1, n_cols_detected+1)]
                 )
-            i = head_row + expected_rows + 2  # advance past block and notes/comments
+            i = block_end  # the next plate may follow without a blank row
         return plates
 
     # 1. Parse plates for each sheet
@@ -856,12 +860,9 @@ def get_border_fraction(mask, row_data, OID):
     max_length = max(v_left, v_right, h_top, h_bottom)
 
     # Normalize by respective dimension lengths to get fraction
-    fractions = [
-        v_left / mask.shape[0],    # vertical edges normalized by height
-        v_right / mask.shape[0],
-        h_top / mask.shape[1],     # horizontal edges normalized by width
-        h_bottom / mask.shape[1]
-    ]
+    # (of the object, not of the padded crop)
+    height, width = y_max - y_min + 1, x_max - x_min + 1
+    fractions = [v_left / height, v_right / height, h_top / width, h_bottom / width]
     max_fraction = max(fractions)
 
     # Store in row_data dict
@@ -972,16 +973,13 @@ def channel_mask_feat_calc(mask, mask_channel, staining, row_data, OID, spacing)
         row_data[f"{staining}_area_T_ratio"] = props_mask_channel.area / props_mask.area if props_mask.area != 0 else 0
 
         # Calculate (normalized) asymmetry as Euclidean distance between centroids, divided by sqrt(area)
-        centroid_dist = calculate_eucl_distance(
-            props_mask_channel.centroid[1], props_mask_channel.centroid[0],
-            props_mask.centroid[1], props_mask.centroid[0],
-            spacing
-        )
-        row_data[f"{staining}_asymmetry"] = centroid_dist / np.sqrt(props_mask.area) if props_mask.area != 0 else 1
+        # (both already in µm, since regionprops applies the spacing)
+        centroid_dist = np.hypot(*np.subtract(props_mask_channel.centroid, props_mask.centroid))
+        row_data[f"{staining}_asymmetry"] = centroid_dist / np.sqrt(props_mask.area) if props_mask.area != 0 else 0
     else:
         row_data[f"{staining}_area_T"] = 0
         row_data[f"{staining}_area_T_ratio"] = 0
-        row_data[f"{staining}_asymmetry"] = 1
+        row_data[f"{staining}_asymmetry"] = 0  # not defined; 0 as for the other thresholded features
 
     return row_data
 
@@ -1032,8 +1030,8 @@ def convex_hull_features(mask, row_data, OID, spacing, min_area_fraction=0.005):
         convex_moments[0, 1] / convex_moments[0, 0]
     ])
 
-    # Normalized Euclidean distance between centroids as asymmetry measure
-    centroid_dist = np.linalg.norm(object_centroid - convex_centroid) / np.sqrt(object_area)
+    # Normalized Euclidean distance between centroids as asymmetry measure (pixels to µm, area is in µm²)
+    centroid_dist = np.linalg.norm(object_centroid - convex_centroid) * spacing / np.sqrt(object_area)
     row_data["asymmetry"] = centroid_dist
 
     # Normalized area difference between convex hull and object as concavity metric
@@ -1426,8 +1424,8 @@ def intensity_features_for_round(
 
         staining_key = f"R{int(round_id)}__{stain}"
 
-        img = img_stack[ch_idx, 0]
-        img = np.pad(img, pad_width=20, mode="constant", constant_values=0)
+        img_crop = img_stack[ch_idx, 0]
+        img = np.pad(img_crop, pad_width=20, mode="constant", constant_values=0)
 
         if img.shape != mask_bool.shape:
             raise ValueError(
@@ -1439,7 +1437,8 @@ def intensity_features_for_round(
         # Smooth, mask and threshold - but only when something actually consumes the
         # result, since the blur runs per stain per object.
         if include_thresholded or include_substructure:
-            img_proc = filters.gaussian(img, sigma=sigma, preserve_range=True)
+            # Blur before padding, so that the zeros do not darken the organoid's edge
+            img_proc = np.pad(filters.gaussian(img_crop, sigma=sigma, preserve_range=True), pad_width=20)
             img_proc[~mask_bool] = 0
             thr = thresholds_round.get(stain, 0)
             mask_channel = (img_proc > thr) & mask_bool

@@ -344,7 +344,9 @@ for example an ROI whose mask is not a single connected component.
 
 **Units.** Every length is in µm and every area in µm², derived from the pixel size at the
 `pyramid_level` you measured at. The only exception is `StraightEdge_longest`, which is a pixel
-count and therefore depends on `pyramid_level`.
+count and therefore depends on `pyramid_level`. Ratios, such as the asymmetry features (distance
+between centroids / √area) and `StraightEdge_longest_fraction` (share of the side of the object's
+bounding box), have no unit.
 
 **Naming.** Intensity features are prefixed with the round and stain: `R0__DAPI_mean`.
 Morphology features have no prefix, because they are measured once from the segmentation round.
@@ -356,7 +358,7 @@ Morphology features have no prefix, because they are measured once from the segm
 | Edge artefacts | `StraightEdge_longest`, `StraightEdge_longest_fraction` — high values flag objects clipped by a field border |
 | Crypts | `crypt_count`, `crypt_length_total`, `crypt_length_max` |
 | Intensity (per stain) | `_min`, `_mean`, `_max`, `_std`, `_Q{q}` over all pixels in the mask |
-| Thresholded (per stain) | `_T_min/_T_mean/_T_max/_T_std/_T_Q{q}` over pixels above the stain threshold, plus `_area_T` (µm²), `_area_T_ratio`, `_asymmetry`, `_potency` (mean × thresholded area) |
+| Thresholded (per stain) | `_T_min/_T_mean/_T_max/_T_std/_T_Q{q}` over pixels above the stain threshold, plus `_area_T` (µm²), `_area_T_ratio`, `_asymmetry`, `_potency` (mean × thresholded area). All are 0 if no pixel is above the threshold |
 | Substructure (per stain) | `_substructures_count`, `_substructures_size` (mean µm²), `_substructures_intensity` — connected components of the thresholded signal **inside** the object |
 | Moments | `moments-*` and `{stain}_moments_weighted-*` from `regionprops` |
 | Co-localization | `R0__DAPI--R1__EPCAM_PearsonR` — Pearson correlation between every pair of (round, stain) intensity vectors within the mask |
@@ -383,6 +385,7 @@ phenotype, so they are kept in `obs` as metadata rather than fed to PCA/UMAP/clu
 | `conditions tested by distance against the spread between wells only` in notebook 3 | These conditions are on one plate (or there are too few plates and conditions to estimate the variation between plates), so a difference specific to that plate, e.g. from its preparation, cannot be told from an effect. Repeat them on further plates to confirm hits. |
 | Some wells are skipped | Only wells annotated in **all four** layout sheets are processed. The per-plate summary printed during extraction says how many wells and objects were dropped and why. |
 | Fewer objects than expected | Objects whose mask is not a single connected component are skipped by design. The count appears in the per-plate summary. |
+| `Image size estimated from the organoid positions` in notebook 2 | The OME-Zarr plates could not be opened (moved, or not mounted), so the image size is taken from the outermost organoids of each plate. An organoid at the right or bottom border is then only removed if at least 2 of the plate end there. |
 | `outlier check and its plots skipped` in notebook 2 | The outlier check needs at least 10 organoids per plate and condition. Smaller groups are not assessed and their organoids are kept. |
 | A stain-specific filter removes everything | Objects stained with a different antibody mix have `NaN` for that feature. `filter_organoids_by` keeps them by default (`keep_na=True`); pass `keep_na=False` to drop them deliberately. |
 | `subsample_anndata_geosketch needs the optional 'geosketch' package` | Geometric sketching is not part of the pinned dependency set. Add it with `uv add geosketch`, or use `random_subset_anndata_frac` instead. |
