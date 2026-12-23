@@ -1532,6 +1532,118 @@ def describe_clusters(
     return summary, deltas
 
 
+def phenotype_shares(ad, control, phenotype_key="phenotype", condition_cols=("Medium", "Cell_line", "ABs", "Other"),
+                     plate_col="Barcode", well_col="Well", min_organoids=10, plot=True, save_table=False, save_plot=False):
+    """Test whether a condition changes the share of each phenotype, with wells as replicates.
+
+    The share of a phenotype is its part of the organoids of a well that are in ad. Shares are compared
+    after the arcsine square root transformation, which makes their spread similar for rare and common
+    phenotypes, with the same test as feature_effects in Fcts_QC: against the matched control wells on
+    the same plate, with the spread between wells pooled over all conditions (made for few replicates,
+    assumes a similar spread in all of them). The FDR covers all phenotypes and conditions.
+
+    The shares of a well add up to 100%, so if one phenotype becomes more frequent, others become less
+    frequent even if their number of organoids stays the same.
+
+    Parameters:
+    - ad (anndata.AnnData): Object with the phenotypes in ad.obs[phenotype_key].
+    - control (dict): Negative control, e.g. {"Medium": "Ctrl"}, as in 3_QualityControl. Conditions are only
+      compared with control wells that have the same value in all other condition_cols.
+    - phenotype_key (str): Column in ad.obs with the phenotypes or cluster labels.
+    - condition_cols (list of str): Columns in ad.obs that together define a condition.
+    - plate_col, well_col (str): Columns in ad.obs with the plate ID and the well name.
+    - min_organoids (int): Wells with fewer organoids are left out, since their shares are too uncertain.
+    - plot (bool): Plot the shares of all wells.
+    - save_table (bool): Save the table as "4_PhenotypeShares.csv" in ad.uns["table_dir"].
+    - save_plot (bool): Save the figure to ad.uns["plot_dir"].
+
+    Returns:
+    - table (pd.DataFrame): Also in ad.uns["phenotype_shares"]. One row per condition and phenotype: mean share in
+      the control and condition wells, difference (all in %), p, fdr, changed (FDR < 5%) and the number of
+      wells and plates. The shares per well are in ad.uns["phenotype_shares_by_well"].
+    """
+    from Functions.Fcts_Base import save_df
+    from Functions.Fcts_QC import _effect_tests, _matched_means, _print_untested, _well_conditions
+
+    if phenotype_key not in ad.obs.columns:
+        raise ValueError(f"'{phenotype_key}' not found in ad.obs.")
+    by_well = [ad.obs[plate_col].astype(str).to_numpy(), ad.obs[well_col].astype(str).to_numpy()]
+    info = _well_conditions(ad, control, condition_cols, by_well)
+    counts = pd.crosstab(by_well, ad.obs[phenotype_key].astype(str).to_numpy()).reindex(info.index)
+    n = counts.sum(axis=1)
+    too_few = n < min_organoids
+    if too_few.any():
+        print(f"{too_few.sum()} wells with fewer than {min_organoids} organoids left out: "
+              + ", ".join(f"{p} {w}" for p, w in counts.index[too_few]) + ".")
+    counts, info, n = counts[~too_few], info[~too_few], n[~too_few]
+    shares = counts.div(n, axis=0)
+
+    table = _effect_tests(np.arcsin(np.sqrt(shares)), info, counting=1 / (4 * n))
+    if table.empty:
+        print("Phenotype shares: nothing to test. Needs 2 wells per condition and 2 matched control wells on its plates.")
+        return table
+    table = table.rename(columns={"outcome": "phenotype"}).sort_values(["condition", "phenotype"], ignore_index=True)
+    table[["share_control", "share_condition"]] = 100 * _matched_means(shares, info, table["condition"], table["phenotype"])
+    table["difference"] = table["share_condition"] - table["share_control"]
+    table = table[["condition", "phenotype", "share_control", "share_condition", "difference", "p", "fdr", "changed",
+                   "n_wells", "n_control_wells", "n_plates", "plate_based"]]
+    long = shares.rename_axis(columns="phenotype").stack().rename("share").reset_index()
+    long.columns = ["plate", "well", "phenotype", "share"]
+    long["share"] *= 100
+    long = long.merge(info[["condition", "control", "match"]].reset_index(), on=["plate", "well"])
+    ad.uns["phenotype_shares"], ad.uns["phenotype_shares_by_well"] = table, long
+
+    changed = table[table["changed"]]
+    print(f"Phenotype shares (FDR < 5%): {len(changed)} of {len(table)} comparisons changed"
+          + (": " + "; ".join(f"{r.condition}: {r.phenotype} {r.share_control:.0f}% -> {r.share_condition:.0f}%"
+                              for r in changed.itertuples()) if len(changed) else "")
+          + ". See ad.uns['phenotype_shares'].")
+    _print_untested(info, table)
+    if save_table:
+        save_df(ad.uns["table_dir"], "4_PhenotypeShares", table)
+    if plot:
+        _plot_phenotype_shares(table, long, ad.uns["plot_dir"] if save_plot else None)
+    return table
+
+
+def _plot_phenotype_shares(table, long, plot_dir):
+    """One panel per phenotype: share per well (dots) and mean (line) per condition, controls first in their group."""
+    from Functions.Fcts_QC import _BLUE, _GRAY, _GRID, _INK_SECONDARY
+
+    order = long[["match", "control", "condition"]].drop_duplicates().sort_values(
+        ["match", "control", "condition"], ascending=[True, False, True])
+    conditions = list(order["condition"])
+    phenotypes = sorted(long["phenotype"].unique())
+    changed = set(map(tuple, table.loc[table["changed"], ["condition", "phenotype"]].to_numpy()))
+    ncols = min(4, len(phenotypes))
+    nrows = -(-len(phenotypes) // ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(1.5 + ncols * 2, 0.9 + nrows * (0.6 + 0.16 * len(conditions))),
+                             sharey=True, squeeze=False, layout="constrained")
+    for ax, phenotype in zip(axes.flat, phenotypes):
+        of_phenotype = long[long["phenotype"] == phenotype]
+        for y, (cond, is_control) in enumerate(zip(conditions, order["control"])):
+            values = of_phenotype.loc[of_phenotype["condition"] == cond, "share"].to_numpy()
+            color = _INK_SECONDARY if is_control else _BLUE if (cond, phenotype) in changed else _GRAY
+            ax.scatter(values, np.full(len(values), y), s=12, color=color, alpha=0.7, linewidths=0, zorder=3)
+            ax.vlines(values.mean(), y - 0.35, y + 0.35, color=color, linewidth=1.5, zorder=2)
+        ax.set_title(phenotype)
+        ax.set_xlim(left=0)
+        ax.grid(axis="x", color=_GRID, linewidth=0.6)
+        ax.set_axisbelow(True)
+        ax.tick_params(axis="y", length=0)
+    for ax in axes.flat[len(phenotypes):]:
+        ax.set_axis_off()
+    axes[0, 0].set_yticks(range(len(conditions)), conditions)
+    axes[0, 0].set_ylim(len(conditions) - 0.5, -0.5)
+    fig.supxlabel("Share of the organoids of a well (%)", fontsize="medium")
+    handles = [plt.Line2D([], [], linestyle="", marker="o", markersize=4, color=c, label=l) for c, l in
+               [(_INK_SECONDARY, "control"), (_BLUE, "changed (FDR < 5%)"), (_GRAY, "not changed")]]
+    fig.legend(handles=handles, loc="outside upper center", ncol=3, frameon=False)
+    if plot_dir is not None:
+        save_fig(fig, plot_dir, "Phenotype_shares", dpi=300)
+    plt.show()
+
+
 def subsample_anndata_geosketch(ad, fraction=0.1, use_rep="X_pca", random_state=0):
     """Geometric-sketch subsampling. Requires the optional `geosketch` package."""
     try:

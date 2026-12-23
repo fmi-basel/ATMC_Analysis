@@ -3,6 +3,7 @@ import math
 import re
 import scipy.ndimage
 import scipy.sparse
+import scipy.special
 import scipy.stats
 import pandas as pd
 import numpy as np
@@ -13,7 +14,7 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import Patch, Rectangle
 from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator, NullLocator
 from scipy.optimize import minimize_scalar
-from Functions.Fcts_Base import remove_organoids
+from Functions.Fcts_Base import remove_organoids, save_df, save_fig
 
 """
 ***
@@ -1897,6 +1898,84 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
     return adata
 
 
+def feature_effects(adata, control, condition_cols=_DEFAULT_CONDITIONS, plate_col="Barcode", well_col="Well",
+                    features=None, layer="robust_scaled", min_organoids=5, n_top=5, max_correlation=0.9, plot=True,
+                    save_table=False, save_plot=False):
+    """
+    Which features change in each condition compared with the control, with wells as replicates.
+
+    Each well counts as one value per feature: the 20% trimmed mean of its organoids in `layer`. As in
+    phenotypic_activity, a condition is only compared with the control wells on its plate that have the
+    same value in every condition column that is not a key of `control`.
+
+    Test (see _effect_tests): linear model with an offset per plate and one effect per condition. For few
+    replicates, e.g. triplicates, the spread between replicate wells is pooled over all conditions and
+    moderated over the features (as in limma; Smyth, 2004). Wells with few organoids are less certain
+    and count less. This assumes a similar spread in all conditions; one that varies much more than the
+    others gets too many false calls. Conditions on several plates must also exceed the variation between
+    plates (plate_based); on a single plate, a difference specific to that plate cannot be told from an
+    effect. The FDR covers all features and conditions together.
+
+    Features that only exist in some organoids (e.g. staining along the crypts) are compared between
+    the organoids that have them.
+
+    Parameters:
+    adata (anndata.AnnData): The AnnData object after normalize_groups.
+    control (dict): Negative control cells as in phenotypic_activity.
+    condition_cols (list of str): Columns in adata.obs that together define a condition.
+    plate_col, well_col (str): Columns in adata.obs with the plate ID and the well name.
+    features (list of str, optional): Features to test. None uses all.
+    layer (str): Layer for the effects. "robust_scaled": in SDs of the control organoids.
+    min_organoids (int): Organoids with a value that a well needs to count for a feature.
+    n_top (int): Features per condition in the heatmap, strongest first.
+    max_correlation (float): The heatmap skips features correlated more than this with a shown one.
+    plot (bool): Plot the heatmap of the strongest changed features.
+    save_table (bool): Save the table as "3_FeatureEffects.csv" in adata.uns["table_dir"].
+    save_plot (bool): Save the heatmap in adata.uns["plot_dir"].
+
+    Returns:
+    adata (anndata.AnnData): With adata.uns["feature_effects"], one row per condition and feature:
+        effect with 95% confidence interval, p, fdr, changed (FDR < 5%), the mean of the wells in
+        original units (mean_control, mean_condition) and the number of wells and plates.
+    """
+    if layer not in adata.layers:
+        raise ValueError(f"Layer '{layer}' not found; run normalize_groups first.")
+    X = _feature_frame(adata, features, layer=layer)
+    raw = _feature_frame(adata, features)
+    by_well = [adata.obs[plate_col].astype(str).to_numpy(), adata.obs[well_col].astype(str).to_numpy()]
+    n = X.notna().groupby(by_well).sum()
+    enough = n >= min_organoids
+    wells = _trimmed_well_means(X, by_well).where(enough)
+    raw_wells = _trimmed_well_means(raw, by_well).where(enough)
+    info = _well_conditions(adata, control, condition_cols, by_well)
+
+    # Variance between the organoids of a well, averaged over the wells
+    within = X.groupby(by_well).var().where(enough).mean()
+    table = _effect_tests(wells, info, n.where(enough), within)
+    if table.empty:
+        print("Effect per feature: nothing to test. Needs 2 wells per condition and 2 matched control wells on its plates.")
+        adata.uns.pop("feature_effects", None)
+        return adata
+    table = table.rename(columns={"outcome": "feature"})
+    table[["mean_control", "mean_condition"]] = _matched_means(raw_wells, info, table["condition"], table["feature"])
+    table["order"] = -table["effect"].abs()
+    table = table.sort_values(["condition", "changed", "order"], ascending=[True, False, True], ignore_index=True)
+    table = table[["condition", "feature", "effect", "ci_low", "ci_high", "p", "fdr", "changed", "mean_control",
+                   "mean_condition", "n_wells", "n_control_wells", "n_plates", "plate_based"]]
+    adata.uns["feature_effects"] = table
+
+    n_changed = table.groupby("condition")["changed"].sum()
+    print(f"Effect per feature (FDR < 5%), changed features per condition: "
+          + ", ".join(f"{c}: {n}" for c, n in n_changed.items())
+          + f". {table['feature'].nunique()} of {X.shape[1]} features tested. See adata.uns['feature_effects'].")
+    _print_untested(info, table)
+    if save_table:
+        save_df(adata.uns["table_dir"], "3_FeatureEffects", table)
+    if plot and n_changed.any():
+        _plot_feature_effects(table, X, n_top, max_correlation, adata.uns["plot_dir"] if save_plot else None)
+    return adata
+
+
 def check_batch_effects(adata, control, condition_cols=_DEFAULT_CONDITIONS, plate_col="Barcode", well_col="Well",
                         before_layer="transformed", after_layer="z_scaled", features=None, plot=True):
     """
@@ -2342,6 +2421,239 @@ def _distance_test(M, block, labels, variance):
                          "distance_chance_95": np.sqrt(scipy.stats.f.ppf(0.95, d, df - d + 1) / scale),
                          "distance_p": scipy.stats.f.sf(t2 * scale, d, df - d + 1)}
     return results
+
+
+def _well_conditions(adata, control, condition_cols, by_well):
+    """
+    Per well (index (plate, well)): its condition, whether it holds control organoids, and "match", the
+    condition columns that are not a key of `control` and in which control wells have to be the same.
+    """
+    cols = [c for c in condition_cols if c in adata.obs.columns]
+    info = pd.DataFrame({"condition": _condition_labels(adata.obs, cols), "control": _control_mask(adata.obs, control),
+                         "match": _condition_labels(adata.obs, [c for c in cols if c not in control])})
+    info = info.groupby(by_well).agg({"condition": "first", "control": "any", "match": "first"})
+    info.index.names = ["plate", "well"]
+    return info
+
+
+def _effect_tests(Y, info, n=None, within=None, counting=None):
+    """
+    Test every condition against its matched control wells, separately for each outcome (column of Y).
+
+    Linear model per outcome with one offset per block (plate x matched group), so that comparisons
+    stay within the plate, and one effect per condition. The residual variance, pooled over the
+    conditions, is moderated over the outcomes (_moderate_variances). Conditions on several plates are
+    tested twice, with the wells and with the plate means as replicates, and the less significant
+    result counts, for the reasons given in _control_distances.
+
+    With n and within, wells are weighted by their precision, 1 / (r + 1 / n): r is the variance
+    between replicate wells relative to the variance between organoids, one value for all outcomes.
+    Otherwise a condition with few organoids per well (e.g. a toxic one) would get too many false calls.
+
+    With counting, the residual variance is at least the counting error. Otherwise a share that is 0% or
+    100% in every well would have no spread, and any difference a p-value of almost 0.
+
+    Parameters:
+    - Y (pd.DataFrame): Wells x outcomes; NaN = not measured in this well.
+    - info (pd.DataFrame): Output of _well_conditions, same index.
+    - n (pd.DataFrame, optional): Organoids per well and outcome, same shape as Y.
+    - within (pd.Series, optional): Variance between the organoids of a well, per outcome.
+    - counting (pd.Series, optional): Variance of Y from the limited number of organoids, per well.
+
+    Returns:
+    - table (pd.DataFrame): One row per condition and outcome with 2 or more wells of the condition and of
+      its control and 2 or more residual degrees of freedom: effect, ci_low, ci_high, p, fdr (over the
+      whole table), changed, n_wells, n_control_wells, n_plates, plate_based. Outcomes with the same
+      value in all wells are left out.
+    """
+    block = pd.Series(list(zip(info.index.get_level_values("plate"), info["match"]))).factorize()[0]
+    labels = np.where(info["control"], "", info["condition"].astype(object))  # "" = control
+    values = Y.to_numpy(dtype=float)
+    valid = np.isfinite(values)
+    models, counts = [], []
+    # Outcomes measured in the same wells (and organoids) share one model
+    groups = np.where(valid, 1 if n is None else n.to_numpy(), 0)
+    patterns, pattern_of = np.unique(groups, axis=1, return_inverse=True)
+    for k in range(patterns.shape[1]):
+        outcomes = np.flatnonzero(np.ravel(pattern_of) == k)
+        rows = patterns[:, k] > 0
+        rows = rows & np.isin(block, block[rows & (labels == "")])  # only plates with matched controls
+        M, b, l = values[np.ix_(rows, outcomes)], block[rows], labels[rows]
+        varies = np.ptp(M, axis=0) > 0 if len(M) else np.zeros(len(outcomes), dtype=bool)
+        M, outcomes = M[:, varies], outcomes[varies]
+        if not len(outcomes):
+            continue
+        models.append((M, b, l, outcomes, patterns[rows, k]))
+        for cond in sorted(set(l) - {""}):
+            of_cond = l == cond
+            n_control = np.sum((l == "") & np.isin(b, b[of_cond]))
+            if of_cond.sum() >= 2 and n_control >= 2:
+                counts.append(pd.DataFrame({"condition": cond, "outcome": outcomes, "n_wells": of_cond.sum(),
+                                            "n_control_wells": n_control, "n_plates": len(set(b[of_cond]))}))
+
+    fits = {"wells": [f for M, b, l, outcomes, _ in models for f in _fit_effects(M, b, l, outcomes)], "plates": []}
+    if n is not None and fits["wells"]:
+        s2 = pd.concat(fits["wells"]).drop_duplicates("outcome").set_index("outcome")["s2"]
+        organoids = within.to_numpy()[s2.index]
+        mean_1_n = pd.Series({o: np.mean(1 / size) for *_, outcomes, size in models for o in outcomes})[s2.index]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            r = np.nanmedian(np.where(organoids > 0, s2 / organoids - mean_1_n, np.nan))
+        r = max(r, 0) if np.isfinite(r) else 0
+        fits["wells"] = [f for M, b, l, outcomes, size in models
+                         for f in _fit_effects(M, b, l, outcomes, 1 / (r + 1 / size))]
+    floor = {"wells": 0, "plates": 0}
+    if counting is not None:
+        cells = counting.groupby([block, labels])
+        floor = {"wells": counting.mean(), "plates": (cells.mean() / cells.size()).mean()}
+    for M, b, l, outcomes, _ in models:
+        cells = pd.DataFrame(M).groupby([b, l]).mean()
+        fits["plates"] += _fit_effects(cells.to_numpy(), cells.index.get_level_values(0).to_numpy(),
+                                       cells.index.get_level_values(1).to_numpy(), outcomes)
+    if not counts or not fits["wells"]:
+        return pd.DataFrame()
+
+    keys = ["condition", "outcome"]
+    table = pd.concat(counts).merge(_effect_p_values(fits["wells"], floor["wells"]), on=keys)
+    if fits["plates"]:
+        by_plates = _effect_p_values(fits["plates"], floor["plates"]).set_index(keys)
+        by_plates = by_plates.reindex(pd.MultiIndex.from_frame(table[keys]))
+        table["plate_based"] = (table["n_plates"] > 1) & by_plates["p"].notna().to_numpy()
+        stricter = table["plate_based"] & (by_plates["p"].to_numpy() > table["p"])
+        for col in ["effect", "ci_low", "ci_high", "p"]:
+            table[col] = np.where(stricter, by_plates[col], table[col])
+    else:
+        table["plate_based"] = False
+    table["fdr"] = scipy.stats.false_discovery_control(table["p"]) if len(table) else np.nan
+    table["changed"] = table["fdr"] < 0.05
+    table["outcome"] = Y.columns.to_numpy()[table["outcome"]]
+    return table
+
+
+def _fit_effects(M, block, labels, outcomes, weights=None):
+    """
+    (Weighted) least-squares fit of block offsets and condition effects, for all columns of M at once.
+    Returns one table per condition: effect, its unscaled variance, residual variance s2 and degrees of
+    freedom df; empty with fewer than 2 df.
+    """
+    conditions = sorted(set(labels) - {""})
+    design = np.column_stack([block == b for b in np.unique(block)] + [labels == c for c in conditions]).astype(float)
+    df = len(M) - design.shape[1]
+    if df < 2:
+        return []
+    if weights is not None:
+        root = np.sqrt(weights / np.mean(weights))[:, None]
+        design, M = design * root, M * root
+    solve = np.linalg.pinv(design)
+    coef = solve @ M
+    s2 = ((M - design @ coef) ** 2).sum(axis=0) / df
+    return [pd.DataFrame({"condition": cond, "outcome": outcomes, "effect": coef[i], "unscaled": np.sum(solve[i] ** 2),
+                          "s2": s2, "df": df})
+            for i, cond in enumerate(conditions, start=design.shape[1] - len(conditions))]
+
+
+def _effect_p_values(fits, min_variance=0):
+    """Moderated t-test and 95% confidence interval for the tables of _fit_effects."""
+    fits = pd.concat(fits, ignore_index=True)
+    variances = fits.drop_duplicates("outcome").set_index("outcome")
+    s2, df = _moderate_variances(variances["s2"].to_numpy(), variances["df"].to_numpy(dtype=float))
+    s2 = np.maximum(s2, min_variance)
+    position = variances.index.get_indexer(fits["outcome"])
+    se, df = np.sqrt(s2[position] * fits["unscaled"]), df[position]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        fits["p"] = np.where(se > 0, 2 * scipy.stats.t.sf(np.abs(fits["effect"]) / se, df), 1.0)
+    margin = scipy.stats.t.ppf(0.975, df) * se
+    fits["ci_low"], fits["ci_high"] = fits["effect"] - margin, fits["effect"] + margin
+    return fits[["condition", "outcome", "effect", "ci_low", "ci_high", "p"]]
+
+
+def _moderate_variances(s2, df, max_prior=10):
+    """
+    Shrink the variances of many outcomes towards their common value (empirical Bayes; Smyth, 2004), so
+    that a variance that is small by chance does not give a false call. The common value counts at most
+    like max_prior degrees of freedom: features are correlated, so it is less certain than their number
+    suggests (without this limit, simulations gave twice as many false calls if no condition differs).
+    Returns the variances and their degrees of freedom; unchanged with fewer than 3 outcomes.
+    """
+    ok = s2 > 1e-12
+    if ok.sum() < 3:
+        return s2, df
+    half = df[ok] / 2
+    e = np.log(s2[ok]) - scipy.special.digamma(half) + np.log(half)
+    excess = e.var(ddof=1) - scipy.special.polygamma(1, half).mean()  # beyond the sampling variance
+    x = np.inf  # half of the prior degrees of freedom
+    if excess > 0:
+        # Solve trigamma(x) = excess
+        x = 0.5 + 1 / excess
+        for _ in range(50):
+            tri = scipy.special.polygamma(1, x)
+            step = tri * (1 - tri / excess) / scipy.special.polygamma(2, x)
+            x += step
+            if -step / x < 1e-8:
+                break
+    x = min(x, max_prior / 2)
+    common = np.exp(e.mean() + scipy.special.digamma(x) - np.log(x))
+    return (2 * x * common + df * s2) / (2 * x + df), np.minimum(df + 2 * x, df[ok].sum())
+
+
+def _matched_means(values, info, conditions, outcomes):
+    """Mean over the wells of the matched controls and of the condition (n x 2 array), for pairs of condition and outcome."""
+    block = pd.MultiIndex.from_arrays([info.index.get_level_values("plate"), info["match"]])
+    control = values[info["control"].to_numpy()].groupby(block[info["control"].to_numpy()]).mean()
+    means = {}
+    for cond in pd.unique(conditions):
+        wells = (info["condition"] == cond).to_numpy() & ~info["control"].to_numpy()
+        # Every well of the condition with the controls of its own plate, so plates count equally in both
+        matched = control.reindex(block[wells])
+        used = values[wells].notna().to_numpy() & matched.notna().to_numpy()
+        means[cond] = (pd.Series(matched.where(used).mean().to_numpy(), index=values.columns),
+                       values[wells].where(used).mean())
+    return np.array([[means[c][0][o], means[c][1][o]] for c, o in zip(conditions, outcomes)])
+
+
+def _print_untested(info, table):
+    """Name the conditions without a result in the table of _effect_tests."""
+    untested = sorted(set(info.loc[~info["control"], "condition"]) - set(table["condition"]))
+    if untested:
+        print(f"{len(untested)} conditions not tested, fewer than 2 wells or 2 matched control wells on their plates, "
+              f"or too few replicates in total: {'; '.join(untested)}.")
+    plate_based = table.groupby("condition")["plate_based"].any()
+    single = list(plate_based.index[~plate_based])
+    if single:
+        print(f"{len(single)} conditions tested against the spread between wells only (one plate, or too few plates and "
+              f"conditions): a difference specific to a plate would also count as an effect. See the column plate_based.")
+
+
+def _plot_feature_effects(table, X, n_top, max_correlation, plot_dir):
+    """Heatmap of the strongest changed features per condition; dots mark changes with FDR < 5%."""
+    shown = []
+    ranks = X.sample(min(len(X), 5000), random_state=0).rank()
+    for _, rows in table[table["changed"]].groupby("condition"):
+        n = 0
+        for feat in rows["feature"]:  # strongest first
+            if n == n_top:
+                break
+            if feat not in shown:
+                if shown and ranks[shown].corrwith(ranks[feat]).abs().max() > max_correlation:
+                    continue
+                shown.append(feat)
+            n += 1
+    effects = table.pivot(index="feature", columns="condition", values="effect").loc[shown]
+    changed = table.pivot(index="feature", columns="condition", values="changed").loc[shown].eq(True)
+    limit = np.clip(np.nanquantile(np.abs(effects), 0.95), 1, None)
+    fig, ax = plt.subplots(figsize=(3.5 + 0.35 * effects.shape[1], 1.8 + 0.17 * len(shown)), layout="constrained")
+    im = ax.imshow(np.ma.masked_invalid(effects), cmap=_DIVERGING, vmin=-limit, vmax=limit, aspect="auto")
+    y, x = np.nonzero(changed.to_numpy())
+    ax.scatter(x, y, s=8, color=_INK, linewidths=0)
+    ax.set_xticks(range(effects.shape[1]), effects.columns, rotation=45, ha="right", rotation_mode="anchor")
+    ax.set_yticks(range(len(shown)), shown)
+    ax.tick_params(length=0)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    fig.colorbar(im, ax=ax, shrink=0.6, extend="both", label="Effect (SD of the control organoids)")
+    fig.suptitle(f"Strongest changed features, up to {n_top} per condition\n(dot: FDR < 5%, blank: not measured)")
+    if plot_dir is not None:
+        save_fig(fig, plot_dir, "feature_effects")
+    plt.show()
 
 
 def _plot_activity(activity):
