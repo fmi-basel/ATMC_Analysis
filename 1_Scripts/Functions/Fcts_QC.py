@@ -1726,10 +1726,12 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
 
     Distance to the control (for few replicates, e.g. triplicates, where the permutations cannot reach
     significance): difference between a condition and its matched control wells on the same plates, in
-    SDs of the replicate wells and over the principal components, with an F-test (Hotelling's T2). The
-    replicate spread is pooled over all conditions, so 2 or 3 wells per condition are enough, on one
-    plate or with one well per plate on several plates. This assumes a similar spread in all
-    conditions: one whose wells vary much more than the others can come out active without an effect.
+    SDs of the replicates and over the principal components, with an F-test (Hotelling's T2). The
+    replicate spread is pooled over all conditions, so 2 or 3 wells per condition are enough, for any
+    number of control wells and plates, also if these differ between conditions. This assumes a similar
+    spread in all conditions: one that varies much more than the others can come out active without an
+    effect. With several plates, an effect must also be larger than the variation between plates
+    (plate_based). On a single plate, differences specific to that plate cannot be told from an effect.
     The distance is above 0 even without an effect; compare it with distance_chance_95.
 
     Assay window (only with positive_control): per feature and plate, the Z'-factor
@@ -1832,6 +1834,7 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
         activity = activity.reindex(columns=first + [c for c in activity.columns if c not in first])
         activity["distance_active"] = activity["distance_fdr"] < 0.05
         activity["active"] = activity["fdr"] < 0.05
+        activity["plate_based"] = activity["plate_based"].eq(True) if n_distance else False  # no NaN, to be saved
         activity = activity.sort_values(["distance", "mAP"], ascending=False)
     adata.uns["phenotypic_activity"] = activity
     n_active = activity[["distance_active", "active"]].sum() if len(activity) else {"distance_active": 0, "active": 0}
@@ -1845,9 +1848,14 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
     if too_few:
         print(f"{len(too_few)} conditions have too few wells to reach p < 0.05 by mAP, whatever their effect: "
               f"{'; '.join(too_few)}." + (" Use the distance instead." if set(too_few) & set(distances.index) else ""))
-    untested = sorted(set(labels[~is_control]) - set(activity.index) - set(unmatched))
+    untested = sorted(set(labels[~is_control]) - set(distances.index) - set(unmatched))
     if untested:
-        print(f"{len(untested)} conditions not tested, fewer than 2 wells or 2 matched control wells: {'; '.join(untested)}.")
+        print(f"{len(untested)} conditions not tested by distance, fewer than 2 wells or 2 matched control wells, or too few "
+              f"replicates in total to estimate their spread: {'; '.join(untested)}.")
+    if n_distance and not distances["plate_based"].all():
+        print(f"{(~distances['plate_based']).sum()} conditions tested by distance against the spread between wells only (one plate, or "
+              f"too few plates and conditions): a difference specific to a plate would also count as an effect. "
+              f"See the column plate_based.")
 
     window = None
     if positive_control is not None:
@@ -2252,48 +2260,68 @@ def _plot_empty_regions(x, y, plate, well, width, height, grid, flagged, counts,
 def _control_distances(M, plates, match, labels, is_control, variance=0.9):
     """
     Distance of each condition from its matched control wells on the same plates, in SDs of the
-    replicate wells, with an F-test (Hotelling's T2); see phenotypic_activity.
+    replicates, with an F-test (Hotelling's T2); see phenotypic_activity.
 
-    A linear model with one offset per plate x matched group and one effect per condition is fitted to
-    the principal components of the well profiles M. Its residuals give the replicate spread, pooled
-    over all conditions. This also works with one well per plate on several plates. At most one
-    component per 4 residual degrees of freedom is used, so that the spread stays estimable.
+    Conditions on several plates are tested twice, with the wells and with the plate means as
+    replicates, and the less significant result counts: wells of one plate share plate-specific
+    differences and are then not independent, while plate means ignore how many wells they rest on.
 
-    Returns one row per condition with 2 or more wells and 2 or more matched control wells on its plates.
+    Returns one row per condition with 2 or more wells and 2 or more matched control wells on its
+    plates, provided that the replicate spread can be estimated (2 or more residual degrees of freedom).
     """
-    block = pd.Series(list(zip(plates, match)))
-    block_id = block.factorize()[0]
-    rows = pd.Series(is_control).groupby(block_id).transform("any").to_numpy()  # only plates with matched controls
+    block = pd.Series(list(zip(plates, match))).factorize()[0]
+    rows = pd.Series(is_control).groupby(block).transform("any").to_numpy()  # only plates with matched controls
     if not rows.any():
         return pd.DataFrame()
-    M, block_id, labels, is_control = M[rows], block_id[rows], np.asarray(labels)[rows], is_control[rows]
-    conditions = sorted(set(labels[~is_control]))
-    design = np.column_stack([block_id == b for b in np.unique(block_id)]
-                             + [(labels == c) & ~is_control for c in conditions]).astype(float)
+    M, block, is_control = M[rows], block[rows], is_control[rows]
+    labels = np.where(is_control, "", np.asarray(labels, dtype=object)[rows])  # "" = control
+    by_wells = _distance_test(M, block, labels, variance)
+    cells = pd.DataFrame(M).groupby([block, labels]).mean()
+    by_plates = _distance_test(cells.to_numpy(), cells.index.get_level_values(0).to_numpy(),
+                               cells.index.get_level_values(1).to_numpy(), variance)
+    results = {}
+    for cond, row in by_wells.items():
+        wells = labels == cond
+        n_control = (is_control & np.isin(block, block[wells])).sum()
+        if wells.sum() < 2 or n_control < 2:
+            continue
+        n_plates = len(set(block[wells]))
+        plate_based = n_plates > 1 and cond in by_plates
+        if plate_based and by_plates[cond]["distance_p"] > row["distance_p"]:
+            row = by_plates[cond]
+        results[cond] = {**row, "plate_based": plate_based, "n_wells": int(wells.sum()),
+                         "n_control_wells": int(n_control), "n_plates": n_plates}
+    return pd.DataFrame.from_dict(results, orient="index")
+
+
+def _distance_test(M, block, labels, variance):
+    """
+    Hotelling's T2 of every condition against the control (label ""), over the principal components
+    of M (rows: replicates). Linear model with one offset per block (plate x matched group), so that
+    comparisons stay within the plate, and one effect per condition; its residuals, pooled over all
+    conditions, give the replicate spread. At most one component per 4 residual degrees of freedom is
+    used, so that the spread stays estimable. Returns {condition: results}, empty if it is not.
+    """
+    conditions = sorted(set(labels) - {""})
+    design = np.column_stack([block == b for b in np.unique(block)] + [labels == c for c in conditions]).astype(float)
     df = len(M) - design.shape[1]
-    if df < 2 or not conditions:
-        return pd.DataFrame()
+    if df < 2:
+        return {}
+    solve = np.linalg.pinv(design)
+    M = M - pd.DataFrame(M).groupby(block).transform("mean").to_numpy()
     coords = M @ _pca_basis(M, variance)[:max(1, df // 4)].T
     d = coords.shape[1]
-    solve = np.linalg.pinv(design)
     effects = solve @ coords
     residuals = coords - design @ effects
     spread_inv = np.linalg.pinv(residuals.T @ residuals / df)
     results = {}
     for i, cond in enumerate(conditions, start=design.shape[1] - len(conditions)):
-        wells = design[:, i] > 0
-        n_control = (is_control & np.isin(block_id, block_id[wells])).sum()
-        if wells.sum() < 2 or n_control < 2:
-            continue
-        v = np.sum(solve[i] ** 2)  # variance of the effect relative to that of one well
         t2 = effects[i] @ spread_inv @ effects[i]
-        scale = (df - d + 1) / (df * d * v)
+        scale = (df - d + 1) / (df * d * np.sum(solve[i] ** 2))  # sum: variance of the effect / of one replicate
         results[cond] = {"distance": np.sqrt(t2),
                          "distance_chance_95": np.sqrt(scipy.stats.f.ppf(0.95, d, df - d + 1) / scale),
-                         "distance_p": scipy.stats.f.sf(t2 * scale, d, df - d + 1),
-                         "n_wells": int(wells.sum()), "n_control_wells": int(n_control),
-                         "n_plates": len(set(block_id[wells]))}
-    return pd.DataFrame.from_dict(results, orient="index")
+                         "distance_p": scipy.stats.f.sf(t2 * scale, d, df - d + 1)}
+    return results
 
 
 def _plot_activity(activity):
@@ -2302,7 +2330,7 @@ def _plot_activity(activity):
     y = np.arange(len(df))
     row_height = 0.2 if len(df) <= 30 else 0.13
     fig, axes = plt.subplots(1, 2, figsize=(10, 1.5 + row_height * len(df)), sharey=True, layout="constrained")
-    panels = [("distance", "distance_chance_95", "distance_active", "Distance to the control (SD of replicate wells)"),
+    panels = [("distance", "distance_chance_95", "distance_active", "Distance to the control (SD of replicates)"),
               ("mAP", "chance_95", "active", "mAP (own wells ranked before control wells)")]
     for ax, (value, chance, active, xlabel) in zip(axes, panels):
         ax.scatter(df[chance], y, marker="|", s=60, color=_INK_SECONDARY, zorder=2)
