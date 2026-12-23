@@ -4,13 +4,13 @@ warnings.filterwarnings("ignore", message="ignoring keyword argument 'read_only'
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", message=".*The 'nopython' keyword.*")
 
-from skimage import filters, measure, morphology, segmentation
+from skimage import filters, graph, measure, morphology, segmentation
 from natsort import natsorted
 from skan import Skeleton, summarize
 from IPython.display import display
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
-from scipy.ndimage import label, mean as ndi_mean
+from scipy.ndimage import convolve, distance_transform_edt, label, mean as ndi_mean
 import seaborn as sns
 import pandas as pd
 from ez_zarr import ome_zarr
@@ -571,7 +571,7 @@ def draw_line(image, start_coords, end_coords):
 
 
 def skeleton_feats(images, row_data, OID, spacing, sigma_skeleton, radius_multiplier=0.5,
-                   n_angle_determination=50):
+                   n_angle_determination=50, skeleton=None):
     """
     Extracts skeleton-based features from the binary mask image and updates the results dictionary.
 
@@ -586,14 +586,24 @@ def skeleton_feats(images, row_data, OID, spacing, sigma_skeleton, radius_multip
       for feature calculation. Default is 0.5.
     - n_angle_determination (int, optional): Number of pixels used to estimate the direction of
       each branch when elongating it to the mask border. Default is 50.
+    - skeleton (tuple, optional): Output of extract_skeleton_features, if already computed.
     """
-    mask = images["Mask"]
-    _, _, _, _, crypt_number, crypt_length_total, longest_crypt = extract_skeleton_features(
-        mask, spacing, sigma_skeleton, radius_multiplier, n_angle_determination)
+    if skeleton is None:
+        skeleton = extract_skeleton_features(
+            images["Mask"], spacing, sigma_skeleton, radius_multiplier, n_angle_determination)
+    crypt_number, crypt_length_total, longest_crypt = skeleton[4:]
     row_data["crypt_count"] = crypt_number
     row_data["crypt_length_total"] = crypt_length_total
     row_data["crypt_length_max"] = longest_crypt
     return row_data
+
+
+def _crypt_branches(skeleton, mask_circle):
+    """Skeleton branches that count as crypts: no links between two forks, and no stems below a fork."""
+    branches = summarize(Skeleton(skeleton), separator="-")
+    branches = branches[branches["branch-type"] != 2]
+    branches = define_center_touching_branches(branches, mask_circle)
+    return branches[~((branches["branch-type"] == 1) & (branches["Touching"] == 1))]
 
 
 def extract_skeleton_features(image, spacing, sigma_skeleton=3, radius_multiplier=0.5, n_angle_determination=50):
@@ -618,13 +628,10 @@ def extract_skeleton_features(image, spacing, sigma_skeleton=3, radius_multiplie
     skeleton[mask_circle.astype(bool)] = 0
 
     if np.sum(skeleton.astype(bool)) > 2:
-        skeleton_data = summarize(Skeleton(skeleton), separator="-")
-        skeleton_data = skeleton_data[skeleton_data["branch-type"] != 2]
         elongated_skeleton = np.copy(skeleton)
         skeleton_int = np.copy(skeleton)
 
-        skeleton_data = define_center_touching_branches(skeleton_data, mask_circle)
-        skeleton_data = skeleton_data[~((skeleton_data["branch-type"] == 1) & (skeleton_data["Touching"] == 1))]
+        skeleton_data = _crypt_branches(skeleton, mask_circle)
         skeleton_data = determine_skeleton_endpoints(skeleton_data, center, spacing)
 
         for row in skeleton_data.index:
@@ -640,10 +647,7 @@ def extract_skeleton_features(image, spacing, sigma_skeleton=3, radius_multiplie
             elongated_skeleton = draw_line(elongated_skeleton, (x, y), (x_end, y_end))
 
         # Re-calculate features after elongation
-        skeleton_data = summarize(Skeleton(elongated_skeleton), separator="-")
-        skeleton_data = skeleton_data[skeleton_data["branch-type"] != 2]
-        skeleton_data = define_center_touching_branches(skeleton_data, mask_circle)
-        skeleton_data = skeleton_data[~((skeleton_data["branch-type"] == 1) & (skeleton_data["Touching"] == 1))]
+        skeleton_data = _crypt_branches(elongated_skeleton, mask_circle)
         crypt_number = len(skeleton_data)
         crypt_length_total = np.sum(skeleton_data["branch-distance"]) * spacing if crypt_number > 0 else 0
         longest_crypt = np.max(skeleton_data["branch-distance"]) * spacing if crypt_number > 0 else 0
@@ -651,6 +655,163 @@ def extract_skeleton_features(image, spacing, sigma_skeleton=3, radius_multiplie
         return elongated_skeleton, mask_circle, radius, center, crypt_number, crypt_length_total, longest_crypt
 
     return skeleton, mask_circle, radius, center, 0, 0, 0
+
+
+def trace_crypts(mask, skeleton, spacing, min_length=5):
+    """
+    Give every crypt pixel its distance from the crypt tip, measured along the crypt.
+
+    Each crypt of the skeleton is followed from its tip to the neck, where it enters the largest
+    circle that fits into the organoid. Every mask pixel belongs to the closest point of these
+    lines, so the whole crypt width is covered and bent crypts are measured along the bend. Crypts
+    that share a stem below a fork both include the stem.
+
+    Parameters:
+    - mask (numpy.ndarray): Binary mask of one organoid.
+    - skeleton (tuple): Output of extract_skeleton_features for this mask.
+    - spacing (float): Pixel size (um).
+    - min_length (float): Crypts that protrude less than this from the circle (um) are skipped, so
+      there can be fewer crypts than crypt_count.
+
+    Returns:
+    - crypts (list of dict): One per crypt, with "length" (um, tip to neck), "pixels" (flat pixel
+      indices into the mask) and "distance" (um from the tip, one per pixel).
+    """
+    lines, mask_circle, radius, center, crypt_number = skeleton[:5]
+    if crypt_number == 0:
+        return []
+    mask = np.asarray(mask).astype(bool)
+    lines = lines.astype(bool)
+    components = measure.label(lines, connectivity=2)
+    n_neighbors = convolve(lines.astype(int), np.ones((3, 3), int), mode="constant") - 1
+    y, x = np.nonzero(lines)
+    from_center = np.full(mask.shape, np.inf)
+    from_center[y, x] = np.hypot(y - center[1], x - center[0])  # center is (x, y)
+
+    # Follow each crypt from the tip to the neck
+    axes = []
+    for _, branch in _crypt_branches(lines, mask_circle).iterrows():
+        ends = [(int(branch[f"image-coord-{e}-0"]), int(branch[f"image-coord-{e}-1"])) for e in ("src", "dst")]
+        # The tip is the free end; if both are free, the one further away from the center
+        tip = max(ends, key=lambda p: (n_neighbors[p] == 1, from_center[p]))
+        component = components == components[tip]
+        inner_end = np.unravel_index(np.argmin(np.where(component, from_center, np.inf)), mask.shape)
+        path, _ = graph.route_through_array(np.where(component, 1, -1), tip, inner_end)
+        path = np.array(path)
+        inside = from_center[path[:, 0], path[:, 1]] < radius
+        if inside.any():
+            path = path[:np.argmax(inside) + 1]
+        distance = np.r_[0, np.cumsum(np.hypot(*np.diff(path, axis=0).T))] * spacing
+        if distance[-1] >= min_length:
+            axes.append((np.ravel_multi_index(path.T, mask.shape), distance))
+    if not axes:
+        return []
+
+    # Closest line point of every pixel. Pixels much further away than the crypt is wide belong to
+    # the body, and so do pixels whose closest point is the neck itself (they lie behind it).
+    off_axis = np.ones(mask.size, dtype=bool)
+    off_axis[np.concatenate([a for a, _ in axes])] = False
+    to_axis, nearest = distance_transform_edt(off_axis.reshape(mask.shape), return_indices=True)
+    pixels = np.flatnonzero(mask)
+    nearest = np.ravel_multi_index(nearest, mask.shape).ravel()[pixels]
+    to_axis = to_axis.ravel()[pixels]
+    half_width = distance_transform_edt(mask).ravel()
+
+    crypts = []
+    for axis, distance in axes:
+        # The width drops to 0 at the end of the tip, so use at least the median width
+        width, position = np.full((2, mask.size), np.nan)
+        width[axis] = np.maximum(half_width[axis], np.median(half_width[axis]))
+        position[axis[:-1]] = distance[:-1]
+        keep = to_axis <= 1.2 * width[nearest]
+        keep &= np.isfinite(position[nearest])
+        crypts.append({"length": distance[-1], "pixels": pixels[keep], "distance": position[nearest[keep]]})
+    return crypts
+
+
+def crypt_intensity_features(img, mask, crypts, background, staining, spacing, tip_zone=30, step=5,
+                             peak_blur=5):
+    """
+    Measure one staining along the crypts of an organoid, over the full crypt width.
+
+    Intensities are above the local background. Each crypt is measured on its own and counts
+    equally. Two regions are compared as (A - B) / (A + B): 1 = only in A, 0 = equal, -1 = only in
+    B. Unlike a ratio, this stays finite if a staining is absent from one region. It is 0 if both
+    regions are within the noise of the background.
+
+    The peak is an area rather than a pixel: the staining is blurred (Gaussian), and the peak area
+    is the connected part of the crypt around the blurred maximum that reaches at least half of it.
+    Its distance is the mean distance of its pixels from the tip, weighted by the blurred staining.
+    A uniform staining has no distinct peak, so its area is the whole crypt and the distance about
+    half of the crypt length.
+
+    Parameters:
+    - img (numpy.ndarray): Image of the staining, same shape as the mask.
+    - mask (numpy.ndarray): Binary mask of the organoid.
+    - crypts (list of dict): Output of trace_crypts.
+    - background (numpy.ndarray): Pixel values of the staining outside all segmented objects.
+    - staining (str): Prefix of the feature names, e.g. "R0__KRT7".
+    - spacing (float): Pixel size (um).
+    - tip_zone (float): Length of the tip zone (um).
+    - step (float): Step size of the profiles (um).
+    - peak_blur (float): Sigma of the Gaussian blur used to find the peak (um).
+
+    Returns:
+    - features (dict): Five features, all NaN if the organoid has no crypt or no background pixels.
+    - profiles (list of numpy.ndarray): Mean intensity per distance step, one array per crypt.
+    """
+    names = ["mean_crypt", "mean_crypt_tip", "crypt_tip_vs_rest", "crypt_vs_body", "crypt_peak_distance"]
+    features = {f"{staining}_{n}": np.nan for n in names}
+    if not crypts or background.size == 0:
+        return features, [np.full(len(_profile_pixels(c, step)), np.nan) for c in crypts]
+
+    level = np.median(background)
+    noise = 1.4826 * np.median(np.abs(background - level))  # robust SD
+    values = img.ravel().astype(float) - level
+
+    def contrast(a, b):
+        a, b = max(a, 0), max(b, 0)
+        return (a - b) / (a + b) if max(a, b) > noise else 0.0
+
+    # Blur only over organoid pixels, so that the dark surroundings do not lower the tip and the rim
+    body = mask.astype(bool).ravel()
+    weight = body.reshape(mask.shape).astype(float)
+    blurred = filters.gaussian(values.reshape(mask.shape) * weight, sigma=peak_blur / spacing, preserve_range=True)
+    blurred = (blurred / np.maximum(filters.gaussian(weight, sigma=peak_blur / spacing), 1e-6)).ravel()
+
+    means, tips, tip_vs_rest, peaks, profiles = [], [], [], [], []
+    for crypt in crypts:
+        v, d = values[crypt["pixels"]], crypt["distance"]
+        body[crypt["pixels"]] = False
+        in_tip = d < tip_zone
+        means.append(v.mean())
+        tips.append(v[in_tip].mean())
+        if crypt["length"] > tip_zone and not in_tip.all():
+            tip_vs_rest.append(contrast(tips[-1], v[~in_tip].mean()))
+
+        n = _profile_pixels(crypt, step)
+        with np.errstate(invalid="ignore"):
+            profile = np.bincount((d // step).astype(int), weights=v, minlength=len(n)) / n
+        profiles.append(profile)
+
+        b = blurred[crypt["pixels"]]
+        if b.max() > noise:
+            high = np.zeros(mask.shape, dtype=bool)
+            high.ravel()[crypt["pixels"][b >= b.max() / 2]] = True
+            areas = label(high, structure=np.ones((3, 3)))[0].ravel()[crypt["pixels"]]
+            in_peak = areas == areas[b.argmax()]
+            peaks.append(np.average(d[in_peak], weights=b[in_peak]))
+
+    results = [np.mean(means), np.mean(tips), np.mean(tip_vs_rest) if tip_vs_rest else np.nan,
+               contrast(np.mean(means), values[body].mean()) if body.any() else np.nan,
+               np.mean(peaks) if peaks else np.nan]
+    features.update({f"{staining}_{n}": float(r) for n, r in zip(names, results)})
+    return features, profiles
+
+
+def _profile_pixels(crypt, step):
+    """Number of pixels in each distance step of a crypt, starting at the tip."""
+    return np.bincount((crypt["distance"] // step).astype(int))
 
 
 def pad_to_aspect_ratio(image, target_aspect_ratio = 1.0):
@@ -1340,6 +1501,7 @@ def morphology_features(
     n_angle_determination: int = 50,
     include_moments: bool = True,
     include_skeleton: bool = True,
+    skeleton=None,
 ):
     """Compute every shape feature of one object from its segmentation mask.
 
@@ -1357,6 +1519,7 @@ def morphology_features(
     - n_angle_determination (int): Pixels used to estimate each branch direction.
     - include_moments (bool): Also compute regionprops image moments.
     - include_skeleton (bool): Compute the crypt features; when False they are removed.
+    - skeleton (tuple, optional): Output of extract_skeleton_features, if already computed.
 
     Returns:
     - row_data (dict): Updated with shape, convex-hull, straight-edge and crypt features.
@@ -1367,7 +1530,7 @@ def morphology_features(
 
     if include_skeleton:
         row_data = skeleton_feats({"Mask": mask}, row_data, OID, spacing, sigma_skeleton,
-                                  radius_multiplier, n_angle_determination)
+                                  radius_multiplier, n_angle_determination, skeleton)
     else:
         # Ensure skeleton-derived features are absent
         row_data.pop("crypt_count", None)
@@ -1895,6 +2058,10 @@ def extract_features_multicycle(
     do_skeleton_features: bool = True,
     do_thresholded_features: bool = True,
     do_substructure_features: bool = True,
+    do_crypt_intensity_features: bool = True,
+    crypt_tip_zone: float = 30,
+    crypt_step: float = 5,
+    crypt_peak_blur: float = 5,
     ):
     """Extract features with multi-round intensity support.
 
@@ -1902,9 +2069,16 @@ def extract_features_multicycle(
     plain list is still accepted and paired by position, but that pairing is unverifiable
     and silently mislabels whole plates when the sort orders of barcodes and folders
     differ, so pass the mapping.
+
+    With `do_crypt_intensity_features` (needs `do_skeleton_features`), every stain is also measured
+    along the crypts (see trace_crypts and crypt_intensity_features): `crypt_tip_zone` is the length
+    of the tip zone, `crypt_step` the step size of the profiles and `crypt_peak_blur` the sigma of
+    the blur used to find the peak, all in um. The profiles are saved as a separate .csv, named in
+    ad.uns["crypt_profiles"], with one row per organoid, crypt and distance step.
     """
 
     thresholds_by_round = normalize_thresholds(thresholds)
+    do_crypt_intensity_features = do_crypt_intensity_features and do_skeleton_features
 
     if rounds_to_extract is None:
         rounds_to_extract = [0]
@@ -1964,6 +2138,7 @@ def extract_features_multicycle(
         os.makedirs(os.path.join(analysis_dir, subfolder), exist_ok=True)
 
     df_total_list = []
+    crypt_profiles = []
     spacings_seen = {}
 
     for bc in ome_zarrs_dict.keys():
@@ -2069,6 +2244,10 @@ def extract_features_multicycle(
                             row_data[f"Staining_R{r}_Ch{ch_i+1}"] = stain
 
                 # Morphology once (segmentation round)
+                skeleton = None
+                if do_skeleton_features:
+                    skeleton = extract_skeleton_features(
+                        mask_for_oid, pixel_spacing, sigma_skeleton, radius_multiplier, n_angle_determination)
                 row_data = morphology_features(
                     mask_for_oid,
                     row_data,
@@ -2079,7 +2258,12 @@ def extract_features_multicycle(
                     n_angle_determination=n_angle_determination,
                     include_moments=do_moments_features,
                     include_skeleton=do_skeleton_features,
+                    skeleton=skeleton,
                 )
+                if do_crypt_intensity_features:
+                    crypts = trace_crypts(mask_for_oid, skeleton, pixel_spacing, min_length=crypt_step)
+                    outside = mask0[label_name][0] == 0  # background: not part of any object
+                    profiles_oid = {}
 
                 # Intensity per round
                 pearson_vectors = {}
@@ -2122,6 +2306,30 @@ def extract_features_multicycle(
 
                     row_data.update(feats_r)
                     pearson_vectors.update(vecs_r)
+
+                    if do_crypt_intensity_features:
+                        for ch_i, stain in enumerate(stains_r):
+                            if not stain:
+                                continue
+                            img_ch = img_r[ch_i, 0]
+                            feats_c, profiles = crypt_intensity_features(
+                                np.pad(img_ch, pad_width=20), mask_for_oid, crypts, img_ch[outside],
+                                f"R{r}__{stain}", pixel_spacing, tip_zone=crypt_tip_zone, step=crypt_step,
+                                peak_blur=crypt_peak_blur)
+                            row_data.update(feats_c)
+                            profiles_oid[f"R{r}__{stain}"] = profiles
+
+                if do_crypt_intensity_features:
+                    for i, crypt in enumerate(crypts):
+                        n_pixels = _profile_pixels(crypt, crypt_step)
+                        crypt_profiles.append(pd.DataFrame({
+                            "Organoid_ID": OID,
+                            "Crypt": i + 1,
+                            "crypt_length_um": crypt["length"],
+                            "distance_from_tip_um": (np.arange(len(n_pixels)) + 0.5) * crypt_step,
+                            "n_pixels": n_pixels,
+                            **{stain: profiles[i] for stain, profiles in profiles_oid.items()},
+                        }))
 
                 # Pearson across all rounds/channels
                 if compute_cross_round_pearson and len(pearson_vectors) >= 2:
@@ -2204,6 +2412,15 @@ def extract_features_multicycle(
     ad.uns["label_name"] = label_name
     ad.uns["rounds_to_extract"] = rounds_to_extract
     ad.uns["segmentation_round"] = int(segmentation_round)
+
+    if crypt_profiles:
+        profile_path = os.path.join(analysis_dir, "2_Tables", f"{result_file_name}_CryptProfiles_{timestamp}.csv")
+        pd.concat(crypt_profiles, ignore_index=True).to_csv(profile_path, index=False, float_format="%.5g")
+        ad.uns["crypt_profiles"] = {"file": profile_path, "tip_zone": crypt_tip_zone, "step": crypt_step,
+                                    "peak_blur": crypt_peak_blur}
+        print(f"Saved the staining profiles of {len(crypt_profiles)} crypts as {profile_path}.")
+    elif do_crypt_intensity_features:
+        print("No crypts found, so no staining profiles were saved.")
 
     save_adata(ad, f"{result_file_name}_{timestamp}")
     return ad

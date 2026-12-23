@@ -8,6 +8,7 @@ import matplotlib as mpl
 import pandas as pd
 import numpy as np
 import random
+import os
 
 def load_img_mask_by_UID(UID, stainings, experiment_setup, ome_zarr_dict, table_name, label_name,
                          pyramid_level, channel_str, add_boundary=False, segmentation_round=0):
@@ -749,3 +750,78 @@ def highlight_UID_in_obsm(
 
     if save_plot:
         save_fig(fig, ad.uns["plot_dir"], f"{UID}_highlight", dpi=300)
+
+
+# Fixed order of group colors, distinguishable with color vision deficiencies
+_GROUP_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+
+
+def plot_crypt_profiles(ad, stainings, group_by="Medium", groups=None, min_organoids=3, file=None, save_plot=False):
+    """
+    Plot staining intensities along the crypts, from the tip towards the neck.
+
+    Crypts are averaged per organoid, organoids per well and wells per group, so organoids with many
+    crypts and wells with many organoids do not dominate. Thin lines are wells, thick lines the mean
+    of the wells. Only organoids in ad are used, so filtering applies. Short crypts end earlier:
+    values far from the tip rest on fewer, longer crypts.
+
+    Parameters:
+    - ad (anndata.AnnData): Output of extract_features_multicycle, also after later notebooks.
+    - stainings (str or list of str): Stainings to plot, e.g. ["R0__KRT7"].
+    - group_by (str): Column in ad.obs to compare.
+    - groups (list, optional): Groups to show, at most 8. None shows all.
+    - min_organoids (int): Organoids a well needs at a distance to be shown there.
+    - file (str, optional): Path to the profile table. None uses ad.uns["crypt_profiles"]["file"].
+    - save_plot (bool): Save the figure in ad.uns["plot_dir"].
+
+    Returns:
+    - fig (matplotlib.figure.Figure)
+    """
+    stainings = [stainings] if isinstance(stainings, str) else list(stainings)
+    if file is None:
+        if "crypt_profiles" not in ad.uns:
+            raise ValueError("ad has no crypt profiles: no crypts were found or do_crypt_intensity_features was off.")
+        file = ad.uns["crypt_profiles"]["file"]
+    if not os.path.exists(file):
+        raise FileNotFoundError(f"Profile table not found: {file}. Pass its new location as `file`.")
+    df = pd.read_csv(file, dtype={"Organoid_ID": str})
+    unknown = [s for s in stainings if s not in df.columns]
+    if unknown:
+        raise ValueError(f"Stainings not in the profile table: {unknown}")
+
+    obs = ad.obs.set_index(ad.obs["Organoid_ID"].astype(str))[["Barcode", "Well", group_by]].astype(str)
+    df = df[df["Organoid_ID"].isin(obs.index)]
+    df = df.join(obs.rename(columns={"Barcode": "_plate", "Well": "_well", group_by: "_group"}), on="Organoid_ID")
+    without = sorted(set(obs[group_by]) - set(df["_group"])) if groups is None else []
+    if without:
+        print(f"No crypts, so not shown: {', '.join(without)}")
+    groups = sorted(df["_group"].unique()) if groups is None else [str(g) for g in groups]
+    if len(groups) > len(_GROUP_COLORS):
+        raise ValueError(f"{len(groups)} groups in '{group_by}'; choose at most {len(_GROUP_COLORS)} with `groups`.")
+
+    fig, axes = plt.subplots(1, len(stainings), figsize=(4 * len(stainings), 3), squeeze=False, layout="constrained")
+    x = "distance_from_tip_um"
+    for ax, staining in zip(axes[0], stainings):
+        organoids = df.groupby(["_group", "_plate", "_well", "Organoid_ID", x])[staining].mean().dropna()
+        wells = organoids.groupby(["_group", "_plate", "_well", x]).agg(["mean", "size"])
+        wells = wells.loc[wells["size"] >= min_organoids, "mean"]
+        for group, color in zip(groups, _GROUP_COLORS):
+            if group not in wells.index.get_level_values("_group"):
+                continue  # no crypts, or too few organoids
+            per_well = wells[group].unstack(x).T.sort_index()
+            ax.plot(per_well.index, per_well, color=color, linewidth=0.6, alpha=0.5)
+            ax.plot(per_well.index, per_well.mean(axis=1), color=color, linewidth=2, label=group)
+        ax.set(title=staining, xlabel="Distance from the crypt tip (µm)", xlim=(0, None))
+        ax.set_ylim(bottom=min(0, ax.get_ylim()[0]))  # so that small differences do not look large
+        if not ax.lines:
+            ax.text(0.5, 0.5, f"fewer than {min_organoids} organoids\nwith crypts per well", ha="center", va="center",
+                    transform=ax.transAxes)
+    axes[0, 0].set_ylabel("Intensity above background")
+    handles = {l.get_label(): l for ax in axes[0] for l in ax.lines if not l.get_label().startswith("_")}
+    if handles:
+        shown = [g for g in groups if g in handles]
+        fig.legend([handles[g] for g in shown], shown, title=group_by, loc="outside right upper", frameon=False)
+    if save_plot:
+        save_fig(fig, ad.uns["plot_dir"], "crypt_profiles")
+    plt.show()
+    return fig
