@@ -15,10 +15,11 @@ The pipeline is organized into a series of Jupyter notebooks, each handling a sp
 | `1b_Match1to1.ipynb` | Matches and merges objects between two runs by centroid proximity (e.g. pairing cells with nuclei). |
 | `2_Filtering.ipynb` | Removes debris, computes outgrowth per well, then removes organoids cut off at the image border, optionally blurred ones, and outlier organoids. Every removal is recorded with its reason. |
 | `3_QualityControl.ipynb` | Flags problematic wells, position effects and saturated channels, transforms and normalizes features per group, then checks batch effects, label consistency and phenotypic activity. |
-| `4_DM.ipynb` | Downstream analysis: dimensionality reduction (PCA, diffusion map, UMAP, t-SNE), the features that shape an embedding, clustering, cluster profiles and naming the clusters as phenotypes. Can run on one plate at a time and transfer the phenotype names from an already named plate. |
+| `4_DM.ipynb` | Downstream analysis: dimensionality reduction (PCA, diffusion map, UMAP, t-SNE), the features that shape an embedding, clustering, cluster profiles, naming the clusters as phenotypes and testing their shares per condition. Can run on one plate at a time and transfer the phenotype names from an already named plate. |
 | `5_Plotting.ipynb` | Work in progress: currently only loads the output of notebook 4. |
 
 Notebooks 2 → 5 each take the `.h5ad` written by the previous one, so run them in order.
+Notebook 3 also tests which features change in each condition; see [Condition Statistics](#condition-statistics).
 
 ---
 
@@ -28,11 +29,11 @@ Notebooks 2 → 5 each take the `.h5ad` written by the previous one, so run them
 |---|---|
 | `Fcts_FE.py` | Feature extraction primitives and experiment setup parsing. |
 | `Fcts_Base.py` | I/O helpers, Excel layout parsing, barcode↔folder resolution, and saving utilities. |
-| `Fcts_DimRed.py` | Dimensionality reduction and clustering methods. |
+| `Fcts_DimRed.py` | Dimensionality reduction, clustering and phenotype shares. |
 | `Fcts_Filtering.py` | Filtering functions, the galleries that show what a filter removed, and the outgrowth calculation. |
 | `Fcts_Matching.py` | Matching and merging of datasets. |
 | `Fcts_Plotting.py` | Plotting and visualization utilities. |
-| `Fcts_QC.py` | Plate, well and staining quality control, feature transformation and normalization, batch-effect and phenotypic-activity checks. |
+| `Fcts_QC.py` | Plate, well and staining quality control, feature transformation and normalization, batch-effect and phenotypic-activity checks, effect per feature. |
 
 ---
 
@@ -367,8 +368,8 @@ to the AnnData:
 | Notebook | Main additions |
 |---|---|
 | 2 | `uns`: `removed_organoids` (step and reason per removed organoid), `Outgrowth_DF`, `image_size` |
-| 3 | `layers` as above; `uns`: `well_qc`, `position_effects`, `saturation`, `saturated_features`, `well_positions`, `radial_effects`, `batch_effects`, `label_consistency`, `phenotypic_activity` |
-| 4 | `obsm`: embeddings such as `X_pca` and `X_umap`; `obs`: cluster labels and `phenotype`; `uns`: `feature_selection` |
+| 3 | `layers` as above; `uns`: `well_qc`, `position_effects`, `saturation`, `saturated_features`, `well_positions`, `radial_effects`, `batch_effects`, `label_consistency`, `phenotypic_activity`, `feature_effects` (also as `3_FeatureEffects.csv`) |
+| 4 | `obsm`: embeddings such as `X_pca` and `X_umap`; `obs`: cluster labels and `phenotype`; `uns`: `feature_selection`, `phenotype_shares` (also as `4_PhenotypeShares.csv`) and `phenotype_shares_by_well` |
 
 Each plate's extraction prints how many objects it produced and, if any were dropped, why —
 for example an ROI whose mask is not a single connected component.
@@ -452,6 +453,33 @@ phenotype, so they are kept in `obs` as metadata rather than fed to PCA/UMAP/clu
 
 ---
 
+## Condition Statistics
+
+| Question | Where | Result |
+|---|---|---|
+| Does a condition differ from the control at all? | `phenotypic_activity`, notebook 3 | `uns["phenotypic_activity"]` |
+| Which features change, and how much? | `feature_effects`, notebook 3 | `uns["feature_effects"]`: effect in SDs of the control organoids with 95% confidence interval, and the means in original units |
+| Does the share of a phenotype change? | `phenotype_shares`, notebook 4 | `uns["phenotype_shares"]`: shares in % and their difference |
+
+**Test.** The replicates are the wells, not the organoids. A condition is compared with the control wells
+on its plate that match in all other condition columns, and needs 2 wells and 2 such control wells. To
+work with triplicates, both tests pool the spread between replicate wells over all conditions and
+stabilize it over the features or phenotypes (as in limma). `changed` means FDR < 5% over all
+comparisons of the table.
+
+**Limits.**
+- `plate_based` = False: the condition was only tested against the spread between wells, because it is on
+  one plate or there are too few plates. A difference specific to that plate then also counts as an effect.
+- A condition whose wells vary much more than the others gets too many false calls.
+- With triplicates on one plate, only clear changes in phenotype shares are found (about half of the
+  simulated ones, where a phenotype dropped from 50% to 20%). "Not changed" is no proof of no effect.
+- Phenotype shares add up to 100% per well: if one goes up, others go down even if their number stays the
+  same. Phenotypes named from clusters of the same data are fine to compare, but name them without
+  looking at the conditions.
+- Crypt features are compared between the organoids that have crypts.
+
+---
+
 ## Troubleshooting
 
 | Issue | Solution |
@@ -467,6 +495,7 @@ phenotype, so they are kept in `obs` as metadata rather than fed to PCA/UMAP/clu
 | `conditions not tested, no control wells with the same ...` in notebook 3 | Phenotypic activity compares a condition only with control wells on its plate that match in all other condition columns. To compare e.g. every cell line with one control line, add the column to the control: `{"Medium": "Ctrl", "Cell_line": "WT"}`. |
 | `conditions have too few wells to reach p < 0.05 by mAP` in notebook 3 | The permutation test has too few possible labelings, e.g. with 3 condition and 3 control wells on one plate. Use the distance to the control instead (`distance_active` in `uns["phenotypic_activity"]`). It works from 2 wells and 2 matched control wells per condition because it pools the replicate spread over all conditions, but a condition that varies much more than the others can come out active without an effect. |
 | `conditions tested by distance against the spread between wells only` in notebook 3 | These conditions are on one plate (or there are too few plates and conditions to estimate the variation between plates), so a difference specific to that plate, e.g. from its preparation, cannot be told from an effect. Repeat them on further plates to confirm hits. |
+| `nothing to test` or `conditions not tested, fewer than 2 wells ...` in notebooks 3 and 4 | The condition or its matched control has fewer than 2 usable wells. Wells with few organoids do not count (`min_organoids`), and the control must match in all other condition columns (see `conditions not tested, no control wells with the same ...`). |
 | Some wells are skipped | Only wells annotated in **all four** layout sheets are processed. The per-plate summary printed during extraction says how many wells and objects were dropped and why. |
 | Fewer objects than expected | Objects whose mask is not a single connected component are skipped by design. The count appears in the per-plate summary. |
 | `Image size estimated from the organoid positions` in notebook 2 | The OME-Zarr plates could not be opened (moved, or not mounted), so the image size is taken from the outermost organoids of each plate. An organoid at the right or bottom border is then only removed if at least 2 of the plate end there. |
