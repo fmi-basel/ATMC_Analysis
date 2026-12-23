@@ -1351,7 +1351,8 @@ def check_saturation(adata, plate_col="Barcode", well_col="Well", ceiling=None, 
     Channels are the prefixes of intensity feature pairs "<channel>_max" and "<channel>_mean". An
     organoid counts as saturated in a channel if its brightest pixel (<channel>_max) is within
     `tolerance` of the channel's ceiling. Without saturation hardly any organoid reaches the
-    brightest value of a channel; with saturation many pile up there.
+    brightest value of a channel; with saturation many pile up there. If the ceiling is taken from
+    the data, one organoid always reaches it, so at least 3 organoids are needed to flag a channel.
 
     In a flagged channel, the features of the brightest pixels (_max and _Q95 to _Q100, also their
     _T_ versions) mostly measure the ceiling. They are listed in adata.uns["saturated_features"],
@@ -1390,7 +1391,7 @@ def check_saturation(adata, plate_col="Barcode", well_col="Well", ceiling=None, 
         "saturated_fraction": saturated.sum() / measured.sum().where(measured.sum() > 0),
         "organoids_measured": measured.sum(),
     })
-    table["flagged"] = table["saturated_fraction"] > max_fraction
+    table["flagged"] = (table["saturated_fraction"] > max_fraction) & (saturated.sum() >= (3 if ceiling is None else 1))
     flagged = list(table.index[table["flagged"]])
     brightest = re.compile(r"(_max|_Q(9[5-9]|100))$")
     affected = [f for f in adata.var_names if brightest.search(f) and any(f.startswith(c + "_") for c in flagged)]
@@ -1447,10 +1448,10 @@ def check_well_positions(adata, x_col="centroid_x_micrometer", y_col="centroid_y
       With many wells even tiny effects are significant, so effects count as relevant from
       |rho| >= min_rho.
 
-    The image size per plate comes from adata.uns["image_size"], stored by remove_cut_organoids
-    before the cut-off organoids were removed; otherwise it is the largest extent of the organoid
-    bounding boxes. The image center is its middle; adata.obs["radial_position"] is the distance
-    from the center (0) relative to half the image size (1 = middle of an image edge).
+    The image size per well comes from adata.uns["image_size"], stored by remove_cut_organoids;
+    otherwise it is estimated per plate (see _image_size). The image center is its middle;
+    adata.obs["radial_position"] is the distance from the center (0) relative to half the image size
+    (1 = middle of an image edge).
 
     Parameters:
     adata (anndata.AnnData): The AnnData object; adata.X holds the features.
@@ -1483,11 +1484,12 @@ def check_well_positions(adata, x_col="centroid_x_micrometer", y_col="centroid_y
     else:
         right, bottom = x, y
         print(f"Bounding box columns {list(box_cols)} not found: cut-off organoids are not checked.")
-    width, height = _image_size(adata, plate, right, bottom)
+    width, height, estimated = _image_size(adata.uns.get("image_size"), plate, well, right, bottom)
 
     touches = np.zeros(len(obs), dtype=bool)
     if has_box:
-        touches = _border_contacts(bx, by, right, bottom, width, height, border_tolerance).any(axis=1).to_numpy()
+        touches = _border_contacts(bx, by, right, bottom, width, height, border_tolerance, plate,
+                                   estimated).any(axis=1).to_numpy()
     radial = np.hypot((x - width / 2) / (width / 2), (y - height / 2) / (height / 2))
     valid = np.isfinite(radial)
 
@@ -1557,21 +1559,25 @@ def check_well_positions(adata, x_col="centroid_x_micrometer", y_col="centroid_y
     return adata
 
 
-def _image_size(adata, plate, right, bottom):
+def _image_size(stored, plate, well, right, bottom):
     """
-    Width and height of each organoid's well image: from adata.uns["image_size"] (stored by
-    remove_cut_organoids) where available, otherwise the largest extent of the bounding boxes
-    (right, bottom) on the plate.
+    Width and height of each organoid's well image, and whether they are estimated: from `stored`
+    (adata.uns["image_size"] from remove_cut_organoids; per plate in older files) where available,
+    otherwise the largest extent of the bounding boxes (right, bottom) on the plate.
     """
     width = pd.Series(right).groupby(plate).transform("max").to_numpy()
     height = pd.Series(bottom).groupby(plate).transform("max").to_numpy()
-    stored = adata.uns.get("image_size")
+    estimated = np.ones(len(plate), dtype=bool)
     if stored is not None:
-        stored = pd.DataFrame(stored).astype({"plate": str}).set_index("plate")
-        known = np.isin(plate, stored.index)
-        width[known] = stored["width"].reindex(plate[known]).to_numpy()
-        height[known] = stored["height"].reindex(plate[known]).to_numpy()
-    return width, height
+        stored = pd.DataFrame(stored)
+        per_well = "well" in stored
+        stored = stored.astype({"plate": str}).set_index(["plate", "well"] if per_well else "plate")
+        size = stored.reindex(pd.MultiIndex.from_arrays([plate, well]) if per_well else plate)
+        known = size["width"].notna().to_numpy()
+        width, height = np.where(known, size["width"], width), np.where(known, size["height"], height)
+        if per_well:
+            estimated = ~known | size["estimated"].eq(True).to_numpy()
+    return width, height, estimated
 
 
 def _removed_cut_positions(adata, plate_col, well_col, x_col, y_col):
@@ -1586,7 +1592,7 @@ def _removed_cut_positions(adata, plate_col, well_col, x_col, y_col):
     plate, well = cut[plate_col].astype(str).to_numpy(), cut[well_col].astype(str).to_numpy()
     x = pd.to_numeric(cut[x_col], errors="coerce").to_numpy(dtype=float)
     y = pd.to_numeric(cut[y_col], errors="coerce").to_numpy(dtype=float)
-    width, height = _image_size(adata, plate, x, y)
+    width, height, _ = _image_size(adata.uns.get("image_size"), plate, well, x, y)
     present = pd.MultiIndex.from_arrays([adata.obs[plate_col].astype(str), adata.obs[well_col].astype(str)])
     keep = (pd.MultiIndex.from_arrays([plate, well]).isin(present)
             & np.isfinite(x) & np.isfinite(y) & np.isfinite(width) & np.isfinite(height))
@@ -1596,11 +1602,18 @@ def _removed_cut_positions(adata, plate_col, well_col, x_col, y_col):
                          "cut": True})[keep]
 
 
-def _border_contacts(bx, by, right, bottom, width, height, tolerance):
-    """Whether each bounding box touches the left, top, right and bottom border of its image."""
+def _border_contacts(bx, by, right, bottom, width, height, tolerance, plate, estimated):
+    """
+    Whether each bounding box touches the left, top, right and bottom border of its image. The
+    outermost organoid always reaches an estimated right or bottom border, so contacts there only
+    count if 2 or more organoids of the plate end at it.
+    """
     with np.errstate(invalid="ignore"):
-        return pd.DataFrame({"left": bx <= tolerance, "top": by <= tolerance,
-                             "right": right >= width - tolerance, "bottom": bottom >= height - tolerance})
+        contacts = pd.DataFrame({"left": bx <= tolerance, "top": by <= tolerance,
+                                 "right": right >= width - tolerance, "bottom": bottom >= height - tolerance})
+    for side in ["right", "bottom"]:
+        contacts[side] &= ~estimated | (contacts[side].groupby(plate).transform("sum").to_numpy() >= 2)
+    return contacts
 
 
 def check_label_consistency(adata, condition_cols=_DEFAULT_CONDITIONS, plate_col="Barcode", well_col="Well",

@@ -227,13 +227,11 @@ def plot_random_organoids_per_cluster(
                          Only the image in the first row and first column (top-left) will display the scalebar.
         add_boundary: If True, overlays the segmentation boundary on the image as np.max(img).
     """
-    from Functions.Fcts_Base import extract_ome_zarr_tables, infer_barcode_folder_map
-    folder_map = infer_barcode_folder_map(ad)
-    folders = folder_map if folder_map else ad.uns["folders"]
-    ad.uns["ome_zarr_dict"], ad.uns["ome_zarr_df"] = extract_ome_zarr_tables(ad.uns["experiment_setup"], ad.uns["source_dir"], folders, ad.uns["table_name"])
+    from Functions.Fcts_Base import open_adata_zarrs
+    ad.uns["ome_zarr_dict"], ad.uns["ome_zarr_df"] = open_adata_zarrs(ad)
 
     # ---------- validations ----------
-    required_uns = ("ome_zarr_dict", "table_name", "label_name", "pixel_spacing", "stainings")
+    required_uns = ("ome_zarr_dict", "table_name", "label_name", "stainings")
     for k in required_uns:
         if (k not in ad.uns):
             raise ValueError(f"ad.uns must contain '{k}' (missing: {k}).")
@@ -259,15 +257,12 @@ def plot_random_organoids_per_cluster(
         thresholds = [None] * len(stainings)
 
     # Pixel size at requested pyramid level
-    base_px_um = float(ad.uns["pixel_spacing"])
-    if base_px_um <= 0:
-        raise ValueError("ad.uns['pixel_spacing'] must be a positive float.")
-    pixel_size_um = base_px_um * (2 ** int(pyramid_level))
-
-    # All organoids and clusters
     all_ids = ad.obs.index
     if len(all_ids) == 0:
         raise ValueError("ad.obs.index is empty; no organoids available to plot.")
+    pixel_size_um = _pixel_size_um(ad, all_ids[0], pyramid_level)
+
+    # All organoids and clusters
     obs_clusters = ad.obs.loc[all_ids, cluster_key]
     if not isinstance(obs_clusters.dtype, pd.CategoricalDtype):
         obs_clusters = obs_clusters.astype(str).astype("category")
@@ -503,6 +498,17 @@ def choose_bar_um(img_width_pixels, px_um, requested_um):
     nice = np.array([1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000], dtype=float)
     return float(nice[(np.abs(nice - target_um)).argmin()])
 
+def _pixel_size_um(ad, uid, pyramid_level):
+    """Pixel size (µm) of an organoid's image at pyramid_level, read from its OME-Zarr plate.
+
+    ad.uns["pixel_spacing"] is not used: it holds the level the features were extracted at.
+    """
+    from Functions.Fcts_FE import get_plate_for_round
+    barcode, well, _ = uid.rsplit("-", 2)
+    plate = get_plate_for_round(ad.uns["ome_zarr_dict"][barcode], ad.uns.get("segmentation_round", 0))
+    return float(plate.images[plate.get_names().index(well)].get_scale(pyramid_level)[-1])
+
+
 # Helper: draw scalebar rectangle
 def draw_scalebar(ax_, img_shape, px_um, bar_um, color, alpha, pad_frac, height_frac):
     """Draw a filled scalebar rectangle in the lower-left corner of an image axis.
@@ -579,19 +585,16 @@ def plot_all_stainings_per_UID(
         Nested dict of the form:
         {uid: {staining: (img, msk)}}
     """
-    from Functions.Fcts_Base import extract_ome_zarr_tables, infer_barcode_folder_map
-    folder_map = infer_barcode_folder_map(ad)
-    folders = folder_map if folder_map else ad.uns["folders"]
-    ad.uns["ome_zarr_dict"], ad.uns["ome_zarr_df"] = extract_ome_zarr_tables(ad.uns["experiment_setup"], ad.uns["source_dir"], folders, ad.uns["table_name"])
+    from Functions.Fcts_Base import open_adata_zarrs
+    ad.uns["ome_zarr_dict"], ad.uns["ome_zarr_df"] = open_adata_zarrs(ad)
 
     if isinstance(uids, str):
         uids = [uids]
     else:
         uids = list(uids)
 
-    pixel_size_um = float(ad.uns["pixel_spacing"]) * (2 ** int(pyramid_level))
-
     for uid in uids:
+        pixel_size_um = _pixel_size_um(ad, uid, pyramid_level)
         bc, well, _ = uid.rsplit("-", 2)
         # stains are indexed by imaging channel, with "" where a channel carries no stain
         uid_stainings = [

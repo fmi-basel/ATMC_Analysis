@@ -1,4 +1,5 @@
 from Functions.Fcts_Base import add_zarr_uns, remove_organoids
+from Functions.Fcts_FE import get_plate_for_round
 from Functions.Fcts_Plotting import load_img_mask_by_UID
 from Functions.Fcts_QC import (_BLUE, _DEFAULT_CONDITIONS, _INK_SECONDARY, _SEQUENTIAL, _border_contacts,
                                _condition_labels, _feature_frame, _image_size, _map_wells, _normal_scores,
@@ -117,17 +118,16 @@ def calculate_outgrowth(ad, n_seeded):
 
 
 def remove_cut_organoids(ad, box_cols=("x_micrometer", "y_micrometer", "len_x_micrometer", "len_y_micrometer"),
-                         plate_col="Barcode", border_tolerance=1.0, channel="R0__DAPI", pyramid_level=1,
-                         add_boundary=False, plot=True):
+                         plate_col="Barcode", well_col="Well", border_tolerance=1.0, channel="R0__DAPI",
+                         pyramid_level=1, add_boundary=False, plot=True):
     """
     Remove organoids cut off at the border of their well image and visualize a sample of them.
 
     An organoid whose bounding box touches the image border is only partly imaged, so its size,
-    shape and intensities are wrong. The image size per plate is the largest extent of all bounding
-    boxes on the plate, since cut-off organoids reach the border. It is stored in
-    ad.uns["image_size"], so that later steps (check_well_positions, or running this again) use the
-    same size instead of estimating it from the remaining organoids, which would cut off the next
-    outermost ones.
+    shape and intensities are wrong. The image size of each well is read from the OME-Zarr plates.
+    If they cannot be opened, it is estimated as the largest extent of all bounding boxes on the
+    plate; the right and bottom border then only count if 2 or more organoids end there. The size is
+    stored in ad.uns["image_size"] for later steps (check_well_positions).
 
     Cut-off organoids still count in calculate_outgrowth. Without bounding boxes, filter on
     StraightEdge_longest with filter_organoids_by instead.
@@ -135,7 +135,7 @@ def remove_cut_organoids(ad, box_cols=("x_micrometer", "y_micrometer", "len_x_mi
     Parameters:
     - ad (anndata.AnnData): Input AnnData object; left unchanged.
     - box_cols (tuple of str): Columns in ad.obs with the bounding box origin x, y and size x, y (µm).
-    - plate_col (str): Column in ad.obs with the plate ID.
+    - plate_col, well_col (str): Columns in ad.obs with the plate ID and the well name.
     - border_tolerance (float): Distance to the image border (µm) that still counts as touching.
     - channel (str): Channel for image visualization.
     - pyramid_level (int): Pyramid level of images for visualization.
@@ -144,7 +144,7 @@ def remove_cut_organoids(ad, box_cols=("x_micrometer", "y_micrometer", "len_x_mi
 
     Returns:
     - ad (anndata.AnnData): A copy without the cut-off organoids (recorded in
-      ad.uns["removed_organoids"]), with ad.uns["image_size"] (width and height per plate, µm).
+      ad.uns["removed_organoids"]), with ad.uns["image_size"] (width and height per well, µm).
     """
     missing = [c for c in box_cols if c not in ad.obs.columns]
     if missing:
@@ -153,25 +153,52 @@ def remove_cut_organoids(ad, box_cols=("x_micrometer", "y_micrometer", "len_x_mi
     plate = ad.obs[plate_col].astype(str).to_numpy()
     bx, by, bw, bh = (pd.to_numeric(ad.obs[c], errors="coerce").to_numpy(dtype=float) for c in box_cols)
     right, bottom = bx + bw, by + bh
-    width, height = _image_size(ad, plate, right, bottom)
-    contacts = _border_contacts(bx, by, right, bottom, width, height, border_tolerance)
+    well = ad.obs[well_col].astype(str).to_numpy()
+    try:
+        stored = _read_image_sizes(ad)
+    except Exception as e:
+        print(f"Image size estimated from the organoid positions: could not read it from the OME-Zarr plates ({e}).")
+        stored = ad.uns.get("image_size")
+    width, height, estimated = _image_size(stored, plate, well, right, bottom)
+    contacts = _border_contacts(bx, by, right, bottom, width, height, border_tolerance, plate, estimated)
     cut = contacts.any(axis=1).to_numpy()
     sides = np.array([", ".join(contacts.columns[row]) for row in contacts.to_numpy()], dtype=object)
 
-    size = pd.DataFrame({"plate": plate, "width": width, "height": height}).groupby("plate", sort=False).first()
-    dims = [f"{w:.0f} x {h:.0f}" for w, h in size.itertuples(index=False)]
+    size = pd.DataFrame({"plate": plate, "well": well, "width": width, "height": height, "estimated": estimated})
+    size = size.drop_duplicates(["plate", "well"], ignore_index=True)
+    dims = [f"{w:.0f} x {h:.0f}" for w, h in zip(size["width"], size["height"])]
+    dims = pd.Series(dims).groupby(size["plate"], sort=False).agg(lambda d: " / ".join(sorted(set(d))))
     per_plate = pd.Series(cut).groupby(plate, sort=False).mean()
     print(f"Cut-off organoids: {cut.sum()} of {len(cut)} ({cut.mean():.1%}) touch the border of their well image "
           f"and were removed (per plate: " + ", ".join(f"{p} {f:.1%}" for p, f in per_plate.items()) + "). "
-          f"Image size (µm): " + (dims[0] if len(set(dims)) == 1 else
-                                  ", ".join(f"{p} {d}" for p, d in zip(size.index, dims))) + ".")
+          f"Image size (µm): " + (dims.iloc[0] if dims.nunique() == 1 else
+                                  ", ".join(f"{p} {d}" for p, d in dims.items())) + ".")
 
     if plot:
         _plot_organoid_images(ad, ad.obs_names[cut], [f"{s} border" for s in sides[cut]],
                               "Organoids cut off at the image border", channel, pyramid_level, add_boundary)
     filtered = remove_organoids(ad, cut, "remove_cut_organoids", "cut off at the " + sides + " image border")
-    filtered.uns["image_size"] = size.reset_index()
+    filtered.uns["image_size"] = size
     return filtered
+
+
+def _read_image_sizes(ad):
+    """
+    Width and height (µm) of the segmentation-round image of every well with organoids, from the
+    OME-Zarr plates (opened if they are not loaded yet).
+    """
+    if "ome_zarr_dict" not in ad.uns:
+        add_zarr_uns(ad)
+    sizes = []
+    for barcode, wells in ad.obs.groupby(ad.obs["Barcode"].astype(str))["Well"]:
+        plate = get_plate_for_round(ad.uns["ome_zarr_dict"][barcode], ad.uns.get("segmentation_round", 0))
+        names = plate.get_names()
+        for well in wells.astype(str).unique():
+            image = plate.images[names.index(well)]
+            level = image.get_pyramid_levels()[0]
+            (height, width), (dy, dx) = image.array_dict[str(level)].shape[-2:], image.get_scale(level)[-2:]
+            sizes.append((barcode, well, width * dx, height * dy, False))
+    return pd.DataFrame(sizes, columns=["plate", "well", "width", "height", "estimated"])
 
 
 def find_outlier_organoids(adata, condition_cols=_DEFAULT_CONDITIONS, plate_col="Barcode", well_col="Well",
