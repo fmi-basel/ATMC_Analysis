@@ -10,7 +10,7 @@ from skan import Skeleton, summarize
 from IPython.display import display
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
-from scipy.ndimage import convolve, distance_transform_edt, label, mean as ndi_mean
+from scipy.ndimage import binary_fill_holes, convolve, distance_transform_edt, gaussian_filter, label, mean as ndi_mean
 import seaborn as sns
 import pandas as pd
 from ez_zarr import ome_zarr
@@ -657,6 +657,18 @@ def extract_skeleton_features(image, spacing, sigma_skeleton=3, radius_multiplie
     return skeleton, mask_circle, radius, center, 0, 0, 0
 
 
+def _above_background(img, background):
+    """Pixel values (flat) above the median of the background pixels, and the background noise (robust SD)."""
+    level = np.median(background)
+    return img.ravel().astype(float) - level, 1.4826 * np.median(np.abs(background - level))
+
+
+def _contrast(a, b, noise):
+    """Compare two regions as (a - b) / (a + b), from -1 to 1; 0 if both are within the noise."""
+    a, b = max(a, 0), max(b, 0)
+    return (a - b) / (a + b) if max(a, b) > noise else 0.0
+
+
 def trace_crypts(mask, skeleton, spacing, min_length=5):
     """
     Give every crypt pixel its distance from the crypt tip, measured along the crypt.
@@ -675,7 +687,9 @@ def trace_crypts(mask, skeleton, spacing, min_length=5):
 
     Returns:
     - crypts (list of dict): One per crypt, with "length" (um, tip to neck), "pixels" (flat pixel
-      indices into the mask) and "distance" (um from the tip, one per pixel).
+      indices into the mask), "distance" (um from the tip, one per pixel) and "width" (um, one per
+      um from the tip to the neck, NaN where no pixel is): the diameter of the largest circle that
+      fits into the organoid at this place.
     """
     lines, mask_circle, radius, center, crypt_number = skeleton[:5]
     if crypt_number == 0:
@@ -725,8 +739,35 @@ def trace_crypts(mask, skeleton, spacing, min_length=5):
         position[axis[:-1]] = distance[:-1]
         keep = to_axis <= 1.2 * width[nearest]
         keep &= np.isfinite(position[nearest])
-        crypts.append({"length": distance[-1], "pixels": pixels[keep], "distance": position[nearest[keep]]})
+        along = position[nearest[keep]]
+        # The largest value across the crypt, because the skeleton is not always exactly in its middle
+        widths = pd.Series(2 * spacing * half_width[pixels[keep]]).groupby(along.astype(int)).max()
+        crypts.append({"length": distance[-1], "pixels": pixels[keep], "distance": along,
+                       "width": widths.reindex(range(int(distance[-1]) + 1)).to_numpy()})
     return crypts
+
+
+def crypt_width_features(crypts):
+    """
+    Width of the crypts (um), averaged over the crypts of an organoid; NaN without crypts.
+
+    `crypt_width_middle` is the median width of the middle third of a crypt. `crypt_width_neck` is
+    the smallest width in the third next to the body, so it finds a constriction also if it is not
+    exactly where the crypt meets the inscribed circle. `crypt_width_ratio` is middle / neck: about
+    1 for a tube, above 1 for a swollen crypt with a narrow neck, below 1 if it widens to the body.
+
+    Parameters:
+    - crypts (list of dict): Output of trace_crypts.
+    """
+    middle, neck = [], []
+    for crypt in crypts:
+        _, mid, base = np.array_split(crypt["width"], 3)
+        if np.isfinite(mid).any() and np.isfinite(base).any():
+            middle.append(np.nanmedian(mid))
+            neck.append(np.nanmin(base))
+    ratio = np.divide(middle, neck)
+    return {f"crypt_width_{name}": float(np.mean(v)) if len(v) else np.nan
+            for name, v in [("middle", middle), ("neck", neck), ("ratio", ratio)]}
 
 
 def crypt_intensity_features(img, mask, crypts, background, staining, spacing, tip_zone=30, step=5,
@@ -765,13 +806,7 @@ def crypt_intensity_features(img, mask, crypts, background, staining, spacing, t
     if not crypts or background.size == 0:
         return features, [np.full(len(_profile_pixels(c, step)), np.nan) for c in crypts]
 
-    level = np.median(background)
-    noise = 1.4826 * np.median(np.abs(background - level))  # robust SD
-    values = img.ravel().astype(float) - level
-
-    def contrast(a, b):
-        a, b = max(a, 0), max(b, 0)
-        return (a - b) / (a + b) if max(a, b) > noise else 0.0
+    values, noise = _above_background(img, background)
 
     # Blur only over organoid pixels, so that the dark surroundings do not lower the tip and the rim
     body = mask.astype(bool).ravel()
@@ -787,7 +822,7 @@ def crypt_intensity_features(img, mask, crypts, background, staining, spacing, t
         means.append(v.mean())
         tips.append(v[in_tip].mean())
         if crypt["length"] > tip_zone and not in_tip.all():
-            tip_vs_rest.append(contrast(tips[-1], v[~in_tip].mean()))
+            tip_vs_rest.append(_contrast(tips[-1], v[~in_tip].mean(), noise))
 
         n = _profile_pixels(crypt, step)
         with np.errstate(invalid="ignore"):
@@ -803,7 +838,7 @@ def crypt_intensity_features(img, mask, crypts, background, staining, spacing, t
             peaks.append(np.average(d[in_peak], weights=b[in_peak]))
 
     results = [np.mean(means), np.mean(tips), np.mean(tip_vs_rest) if tip_vs_rest else np.nan,
-               contrast(np.mean(means), values[body].mean()) if body.any() else np.nan,
+               _contrast(np.mean(means), values[body].mean(), noise) if body.any() else np.nan,
                np.mean(peaks) if peaks else np.nan]
     features.update({f"{staining}_{n}": float(r) for n, r in zip(names, results)})
     return features, profiles
@@ -812,6 +847,171 @@ def crypt_intensity_features(img, mask, crypts, background, staining, spacing, t
 def _profile_pixels(crypt, step):
     """Number of pixels in each distance step of a crypt, starting at the tip."""
     return np.bincount((crypt["distance"] // step).astype(int))
+
+
+def edge_distance(mask, spacing):
+    """Distance (um) of every pixel from the outer edge of the organoid; holes in the mask are no edge."""
+    return distance_transform_edt(binary_fill_holes(mask)) * spacing
+
+
+def edge_intensity_features(img, mask, depth, background, staining, edge_zone=15, step=5):
+    """
+    Measure how one staining is distributed between the edge and the center of the organoid.
+
+    Intensities are above the local background. In a maximum intensity projection, the cells above and
+    below the center are projected onto it, so a marker of all outer cells gives a flat profile rather
+    than a bright edge. The features describe the projected image, not the position in 3D.
+
+    - `_mean_edge`: mean intensity in the edge zone. In organoids less than 2 x edge_zone deep, the
+      zone is the outer half of the depth, so that every organoid has an edge and a center.
+    - `_edge_vs_center`: edge zone (A) and the rest (B) compared as (A - B) / (A + B): 1 = only at
+      the edge, 0 = equal or both within the noise, -1 = only in the center.
+    - `_relative_depth`: mean distance of the staining from the edge (weighted by intensity) / mean
+      distance of all organoid pixels. 1 = even or absent, below 1 = towards the edge, above 1 =
+      towards the center. Does not depend on edge_zone or the size of the organoid.
+
+    Parameters:
+    - img (numpy.ndarray): Image of the staining, same shape as the mask.
+    - mask (numpy.ndarray): Binary mask of the organoid.
+    - depth (numpy.ndarray): Output of edge_distance for this mask.
+    - background (numpy.ndarray): Pixel values of the staining outside all segmented objects.
+    - staining (str): Prefix of the feature names, e.g. "R0__KRT7".
+    - edge_zone (float): Width of the edge zone (um).
+    - step (float): Step size of the profile (um).
+
+    Returns:
+    - features (dict): Three features, NaN without background pixels.
+    - profile (numpy.ndarray): Mean intensity per distance step, starting at the edge.
+    """
+    inside = mask.astype(bool).ravel()
+    d = depth.ravel()[inside]
+    bins = (d // step).astype(int)
+    names = ["mean_edge", "edge_vs_center", "relative_depth"]
+    if background.size == 0:
+        return {f"{staining}_{n}": np.nan for n in names}, np.full(bins.max() + 1, np.nan)
+
+    values, noise = _above_background(img, background)
+    v = values[inside]
+    in_edge = d <= min(edge_zone, d.max() / 2)
+    edge, center = (v[m].mean() if m.any() else v.mean() for m in (in_edge, ~in_edge))
+    n = np.bincount(bins)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        profile = np.bincount(bins, weights=v) / n
+    # Weighted by the profile instead of single pixels, whose noise would look like an even staining
+    weight = np.clip(profile, 0, None)[bins]
+    stained = max(edge, center) > noise and weight.any()
+    results = [edge, _contrast(edge, center, noise),
+               np.average(d, weights=weight) / d.mean() if stained else 1.0]
+    return {f"{staining}_{n}": float(r) for n, r in zip(names, results)}, profile
+
+
+def resolve_double_positive_pairs(pairs, stainings, mixes, rounds):
+    """
+    Check the staining pairs for double_positive_features, or list all of them.
+
+    Parameters:
+    - pairs (None, "all" or list): None: no pairs. "all": every pair imaged together in one antibody
+      mix. A list of pairs, e.g. [("R0__KI67", "R0__OLFM4")]: only these.
+    - stainings (dict): Output of get_stainings.
+    - mixes (iterable): Antibody mixes used in the experiment.
+    - rounds (list of int): Extracted rounds.
+
+    Returns:
+    - pairs (list of tuple)
+    """
+    if pairs is None:
+        return []
+    per_mix = [sorted(f"R{r}__{s}" for r in rounds for s in get_stains_for_round(stainings, mix, r) if s)
+               for mix in mixes]
+    together = natsorted({pair for stains in per_mix for pair in itertools.combinations(stains, 2)})
+    if isinstance(pairs, str):
+        if pairs != "all":
+            raise ValueError(f"double_positive_pairs must be None, 'all' or a list of pairs, got {pairs!r}.")
+        return together
+    pairs = [tuple(p) for p in pairs]
+    wrong = [p for p in pairs if len(p) != 2 or tuple(sorted(p)) not in together]
+    if wrong:
+        raise ValueError(f"double_positive_pairs: {wrong} not imaged together in any antibody mix and extracted round. "
+                         f"Available pairs: {together}")
+    return pairs
+
+
+def double_positive_features(positive, pairs, spacing):
+    """
+    Area that is positive for two stainings, using the same thresholds as the other features.
+
+    In a maximum intensity projection, two markers also overlap if they lie in different cells above
+    each other, so the overlap is an upper limit for true double-positive tissue.
+
+    - `A--B_area_T_both` (um^2) and `A--B_area_T_both_ratio` (share of the organoid area)
+    - `A_share_in_B`: share of the A-positive area that is also B-positive, and `B_share_in_A`.
+      Compare with `B_area_T_ratio`: if equal, the overlap is what independent stainings would give.
+      NaN if nothing is A-positive.
+
+    Parameters:
+    - positive (dict): {staining: boolean array, one value per organoid pixel}.
+    - pairs (list of tuple): Staining pairs; pairs not imaged in this organoid are skipped.
+    - spacing (float): Pixel size (um).
+    """
+    features = {}
+    for a, b in pairs:
+        if a not in positive or b not in positive:
+            continue
+        both = np.count_nonzero(positive[a] & positive[b])
+        features[f"{a}--{b}_area_T_both"] = both * float(spacing) ** 2
+        features[f"{a}--{b}_area_T_both_ratio"] = both / positive[a].size
+        for x, y in [(a, b), (b, a)]:
+            n = np.count_nonzero(positive[x])
+            features[f"{x}_share_in_{y}"] = both / n if n else np.nan
+    return features
+
+
+def focus_regions(mask, depth, spacing):
+    """
+    Weights and pixels for focus_score that are the same for all stainings of an organoid.
+
+    Pixels closer than 6 um to the edge are left out (but at most the outer half of the depth), since
+    the blurred image is one-sided there.
+    """
+    mask = mask.astype(bool)
+    sigmas = [max(1 / spacing, 1) * k for k in (1, 2, 4, 8)]  # 1 to 8 um, at least 1 px
+    weights = [np.maximum(gaussian_filter(mask.astype(np.float32), s), 1e-3) for s in sigmas]
+    return mask, depth > min(6, depth[mask].max() / 2), sigmas, weights
+
+
+def focus_score(img, regions):
+    """
+    Sharpness of one staining in an organoid: contrast of fine (1-2 um) relative to coarse (4-8 um)
+    structures. Lower = more blurred.
+
+    As a ratio within the same pixels, it does not depend on brightness or background, but it does
+    depend on the pattern of the staining: compare organoids only within one staining. The contrast
+    from pixel noise is estimated from the image and subtracted, otherwise dim organoids would look
+    sharp. In a maximum intensity projection, a sharp plane hides blurred ones, so a low score means
+    that no plane was in focus (or that the tissue scatters strongly).
+
+    Parameters:
+    - img (numpy.ndarray): Image of the staining, same shape as the mask.
+    - regions (tuple): Output of focus_regions.
+
+    Returns:
+    - score (float): NaN if the coarse structures do not stand out from the noise.
+    """
+    mask, region, sigmas, weights = regions
+    img = np.where(mask, img, 0).astype(np.float32)
+    blurred = [gaussian_filter(img, s) / w for s, w in zip(sigmas, weights)]
+    # Variance of white noise, from a filter that cancels smooth structures (Immerkaer, 1996)
+    filtered = convolve(img, np.outer([1, -2, 1], [1, -2, 1]).astype(np.float32))[region]
+    noise = (1.4826 * np.median(np.abs(filtered)) / 6) ** 2
+
+    def contrast(i, j):
+        """Variance of the difference between two blurs, with and without its share from noise."""
+        a, b = sigmas[i] ** 2, sigmas[j] ** 2
+        from_noise = noise / (4 * np.pi) * (1 / a + 1 / b - 4 / (a + b))
+        return np.var((blurred[i] - blurred[j])[region]) - from_noise, from_noise
+
+    (fine, _), (coarse, coarse_noise) = contrast(0, 1), contrast(2, 3)
+    return float(np.sqrt(max(fine, 0) / coarse)) if coarse > 2 * coarse_noise and coarse > 0 else np.nan
 
 
 def pad_to_aspect_ratio(image, target_aspect_ratio = 1.0):
@@ -948,6 +1148,10 @@ def test_skeletonization(barcodes, stainings, experiment_setup, ome_zarrs_dict, 
             image = (np.asarray(image) != 0).astype(np.uint8) * 255
             skeleton, mask_circle, radius, center, crypt_count, crypt_length_total, longest_crypt = \
                 extract_skeleton_features(image, spacing, sigma_skeleton, radius_multiplier, n_angle_determination)
+            widths = crypt_width_features(trace_crypts(
+                image, (skeleton, mask_circle, radius, center, crypt_count, crypt_length_total, longest_crypt), spacing))
+            width = (f"{widths['crypt_width_neck']:.0f} / {widths['crypt_width_middle']:.0f} µm"
+                     if np.isfinite(widths["crypt_width_neck"]) else "-")
             image_plot = np.copy(image)
             image_plot[skeleton.astype(bool)] = 0
             img_plot = cv2.circle(image_plot, tuple(center), int(radius*radius_multiplier), 0) # Draw max inscribed circle
@@ -956,7 +1160,8 @@ def test_skeletonization(barcodes, stainings, experiment_setup, ome_zarrs_dict, 
             ax.imshow(img_plot, cmap=plt.cm.gray)
             ax.set_axis_off()
             ax.set_title(
-                f"{well_id} - {obj_id}\nNumber of crypts: {crypt_count}\nCrypt length: {int(crypt_length_total)} µm\nLongest crypt: {int(longest_crypt)} µm",
+                f"{well_id} - {obj_id}\nNumber of crypts: {crypt_count}\nCrypt length: {int(crypt_length_total)} µm\nLongest crypt: {int(longest_crypt)} µm\n"
+                f"Crypt width (neck / middle): {width}",
                 fontsize=12)
 
             if staining is not None:
@@ -1565,10 +1770,13 @@ def intensity_features_for_round(
         Feature names are prefixed via staining name: R{round}__{stain}
     vectors : dict[str, np.ndarray]
         Masked intensity vectors per (round, stain) for Pearson correlations.
+    positive : dict[str, np.ndarray]
+        Same pixels, True above the stain threshold; empty without thresholded features.
     """
 
     row_data_round = {}
     vectors = {}
+    positive = {}
 
     mask_bool = mask.astype(bool)
 
@@ -1646,8 +1854,10 @@ def intensity_features_for_round(
 
         # Pearson vectors (raw intensities within mask) – keep regardless of flags
         vectors[staining_key] = img[mask_bool]
+        if include_thresholded:
+            positive[staining_key] = mask_channel[mask_bool]
 
-    return row_data_round, vectors
+    return row_data_round, vectors, positive
 
 
 
@@ -2062,6 +2272,11 @@ def extract_features_multicycle(
     crypt_tip_zone: float = 30,
     crypt_step: float = 5,
     crypt_peak_blur: float = 5,
+    do_edge_intensity_features: bool = True,
+    edge_zone: float = 15,
+    edge_step: float = 5,
+    double_positive_pairs="all",
+    do_focus_scores: bool = True,
     ):
     """Extract features with multi-round intensity support.
 
@@ -2075,6 +2290,13 @@ def extract_features_multicycle(
     of the tip zone, `crypt_step` the step size of the profiles and `crypt_peak_blur` the sigma of
     the blur used to find the peak, all in um. The profiles are saved as a separate .csv, named in
     ad.uns["crypt_profiles"], with one row per organoid, crypt and distance step.
+
+    With `do_edge_intensity_features`, every stain is also measured by distance from the organoid edge
+    (see edge_intensity_features; `edge_zone` and `edge_step` in um), with the profiles in a second .csv,
+    named in ad.uns["edge_profiles"]. `double_positive_pairs` (None, "all" or a list of pairs, needs
+    `do_thresholded_features`) are the stain pairs of double_positive_features. With `do_focus_scores`,
+    ad.obs gets one "<stain>_focus" column per stain (see focus_score); it is a quality measure, so it
+    is not among the features.
     """
 
     thresholds_by_round = normalize_thresholds(thresholds)
@@ -2132,13 +2354,17 @@ def extract_features_multicycle(
                 "do_substructure_features."
             )
 
+    pairs = resolve_double_positive_pairs(double_positive_pairs if do_thresholded_features else None,
+                                          stainings, used_mixes, rounds_to_extract)
+    print(f"Double-positive area: {len(pairs)} staining pairs, 4 features each.")
+
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%Hh%Mmin%Ss")
 
     for subfolder in ["1_Scripts", "2_Tables", "3_Plots", "4_Results"]:
         os.makedirs(os.path.join(analysis_dir, subfolder), exist_ok=True)
 
     df_total_list = []
-    crypt_profiles = []
+    crypt_profiles, edge_profiles = [], []
     spacings_seen = {}
 
     for bc in ome_zarrs_dict.keys():
@@ -2260,13 +2486,17 @@ def extract_features_multicycle(
                     include_skeleton=do_skeleton_features,
                     skeleton=skeleton,
                 )
-                if do_crypt_intensity_features:
+                if do_skeleton_features:
                     crypts = trace_crypts(mask_for_oid, skeleton, pixel_spacing, min_length=crypt_step)
-                    outside = mask0[label_name][0] == 0  # background: not part of any object
-                    profiles_oid = {}
+                    row_data.update(crypt_width_features(crypts))
+                outside = mask0[label_name][0] == 0  # background: not part of any object
+                depth = edge_distance(mask_for_oid, pixel_spacing)
+                if do_focus_scores:
+                    focus_px = focus_regions(mask_for_oid, depth, pixel_spacing)
+                crypt_profiles_oid, edge_profiles_oid = {}, {}
 
                 # Intensity per round
-                pearson_vectors = {}
+                pearson_vectors, positive = {}, {}
                 for r in rounds_to_extract:
                     img_r_obj = m.get((well, int(r)))
                     if img_r_obj is None:
@@ -2289,7 +2519,7 @@ def extract_features_multicycle(
 
                     thr_r = thresholds_by_round.get(int(r), {})
 
-                    feats_r, vecs_r = intensity_features_for_round(
+                    feats_r, vecs_r, positive_r = intensity_features_for_round(
                     img_stack=img_r,
                     mask=mask_for_oid,
                     stain_names=stains_r,
@@ -2306,18 +2536,28 @@ def extract_features_multicycle(
 
                     row_data.update(feats_r)
                     pearson_vectors.update(vecs_r)
+                    positive.update(positive_r)
 
-                    if do_crypt_intensity_features:
-                        for ch_i, stain in enumerate(stains_r):
-                            if not stain:
-                                continue
-                            img_ch = img_r[ch_i, 0]
-                            feats_c, profiles = crypt_intensity_features(
-                                np.pad(img_ch, pad_width=20), mask_for_oid, crypts, img_ch[outside],
-                                f"R{r}__{stain}", pixel_spacing, tip_zone=crypt_tip_zone, step=crypt_step,
-                                peak_blur=crypt_peak_blur)
+                    for ch_i, stain in enumerate(stains_r):
+                        if not stain:
+                            continue
+                        staining = f"R{r}__{stain}"
+                        img_ch = img_r[ch_i, 0]
+                        background = img_ch[outside]
+                        img_ch = np.pad(img_ch, pad_width=20)  # like the mask
+                        if do_crypt_intensity_features:
+                            feats_c, crypt_profiles_oid[staining] = crypt_intensity_features(
+                                img_ch, mask_for_oid, crypts, background, staining, pixel_spacing,
+                                tip_zone=crypt_tip_zone, step=crypt_step, peak_blur=crypt_peak_blur)
                             row_data.update(feats_c)
-                            profiles_oid[f"R{r}__{stain}"] = profiles
+                        if do_edge_intensity_features:
+                            feats_e, edge_profiles_oid[staining] = edge_intensity_features(
+                                img_ch, mask_for_oid, depth, background, staining, edge_zone, edge_step)
+                            row_data.update(feats_e)
+                        if do_focus_scores:
+                            row_data[f"{staining}_focus"] = focus_score(img_ch, focus_px)
+
+                row_data.update(double_positive_features(positive, pairs, pixel_spacing))
 
                 if do_crypt_intensity_features:
                     for i, crypt in enumerate(crypts):
@@ -2328,8 +2568,16 @@ def extract_features_multicycle(
                             "crypt_length_um": crypt["length"],
                             "distance_from_tip_um": (np.arange(len(n_pixels)) + 0.5) * crypt_step,
                             "n_pixels": n_pixels,
-                            **{stain: profiles[i] for stain, profiles in profiles_oid.items()},
+                            **{stain: profiles[i] for stain, profiles in crypt_profiles_oid.items()},
                         }))
+                if do_edge_intensity_features and edge_profiles_oid:
+                    n_pixels = np.bincount((depth[mask_for_oid.astype(bool)] // edge_step).astype(int))
+                    edge_profiles.append(pd.DataFrame({
+                        "Organoid_ID": OID,
+                        "distance_from_edge_um": (np.arange(len(n_pixels)) + 0.5) * edge_step,
+                        "n_pixels": n_pixels,
+                        **edge_profiles_oid,
+                    }))
 
                 # Pearson across all rounds/channels
                 if compute_cross_round_pearson and len(pearson_vectors) >= 2:
@@ -2376,6 +2624,8 @@ def extract_features_multicycle(
         ]
     
     feats_categorical += [col for col in df_total.columns if col.startswith("Staining_")]
+    # Focus is image quality, not phenotype
+    feats_categorical += [col for col in df_total.columns if col.endswith("_focus")]
     feats_categorical = [col for col in feats_categorical if col in df_total.columns]
     feats_numerical = [col for col in df_total.columns if col not in feats_categorical]
 
@@ -2420,7 +2670,12 @@ def extract_features_multicycle(
                                     "peak_blur": crypt_peak_blur}
         print(f"Saved the staining profiles of {len(crypt_profiles)} crypts as {profile_path}.")
     elif do_crypt_intensity_features:
-        print("No crypts found, so no staining profiles were saved.")
+        print("No crypts found, so no staining profiles along crypts were saved.")
+    if edge_profiles:
+        profile_path = os.path.join(analysis_dir, "2_Tables", f"{result_file_name}_EdgeProfiles_{timestamp}.csv")
+        pd.concat(edge_profiles, ignore_index=True).to_csv(profile_path, index=False, float_format="%.5g")
+        ad.uns["edge_profiles"] = {"file": profile_path, "edge_zone": edge_zone, "step": edge_step}
+        print(f"Saved the edge-to-center staining profiles of {len(edge_profiles)} organoids as {profile_path}.")
 
     save_adata(ad, f"{result_file_name}_{timestamp}")
     return ad

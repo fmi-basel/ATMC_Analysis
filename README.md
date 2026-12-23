@@ -13,7 +13,7 @@ The pipeline is organized into a series of Jupyter notebooks, each handling a sp
 | `1_FeatureExtraction.ipynb` | Loads plate layout Excel files and OME-Zarr data, estimates thresholds, and extracts features from segmented objects. **Main entry point.** |
 | `1_FeatureLoading.ipynb` | Use *instead of* notebook 1 when features were already computed elsewhere (e.g. by a Fractal task) and are stored as feature tables inside the OME-Zarr (AnnData, Parquet, CSV or JSON). Loads and merges them rather than measuring anything. |
 | `1b_Match1to1.ipynb` | Matches and merges objects between two runs by centroid proximity (e.g. pairing cells with nuclei). |
-| `2_Filtering.ipynb` | Removes debris, computes outgrowth per well, then removes organoids cut off at the image border and outlier organoids. Every removal is recorded with its reason. |
+| `2_Filtering.ipynb` | Removes debris, computes outgrowth per well, then removes organoids cut off at the image border, optionally blurred ones, and outlier organoids. Every removal is recorded with its reason. |
 | `3_QualityControl.ipynb` | Flags problematic wells, position effects and saturated channels, transforms and normalizes features per group, then checks batch effects, label consistency and phenotypic activity. |
 | `4_DM.ipynb` | Downstream analysis: dimensionality reduction (PCA, diffusion map, UMAP, t-SNE), the features that shape an embedding, clustering, cluster profiles and naming the clusters as phenotypes. Can run on one plate at a time and transfer the phenotype names from an already named plate. |
 | `5_Plotting.ipynb` | Work in progress: currently only loads the output of notebook 4. |
@@ -136,8 +136,9 @@ depth where it finds any.
 
 **Scale warning for many rounds.** `compute_cross_round_pearson=True` correlates every pair of
 (round, stain) intensity vectors, which grows quadratically: an 18-round panel with 57 stains
-produces 1,653 correlation columns, about 40% of a ~4,000-column table. Set it to `False`
-unless you need the cross-round correlations, and expect the merged `.csv` to reach tens of GB
+produces 1,653 correlation columns, about 40% of a ~4,000-column table. The same holds for
+`double_positive_pairs = "all"` with 4 columns per pair, so list the pairs you need instead. Set
+`compute_cross_round_pearson` to `False` unless you need the cross-round correlations, and expect the merged `.csv` to reach tens of GB
 at that width — the `.h5ad` is the practical output.
 
 **`file_ending`** selects which folders count as plates. It defaults to `.zarr`, which picks up
@@ -265,7 +266,9 @@ segmentation_round  # round holding the ROI table + labels (typically 0)
 rounds_to_extract   # rounds to measure intensities in, e.g. [0] or [0, 1, 2]
 do_moments_features / do_skeleton_features /
 do_thresholded_features / do_substructure_features /
-do_crypt_intensity_features                          # feature groups on/off
+do_crypt_intensity_features /
+do_edge_intensity_features / do_focus_scores         # feature groups on/off
+double_positive_pairs                                # stain pairs, e.g. [("R0__KI67", "R0__OLFM4")]; "all" or None
 ```
 
 **Thresholds.** The threshold cells estimate one value per stain per round and show the
@@ -312,6 +315,14 @@ crypt_peak_blur   # sigma (µm) of the Gaussian blur used to find the peak area
 The last cell plots the profiles per condition (`plot_crypt_profiles`). It also works on the
 AnnData of later notebooks and then only uses the organoids that are still in it.
 
+**Staining from the edge to the center.** With `do_edge_intensity_features`, every stain is also
+measured by distance from the outer edge of the organoid, and plotted with `plot_edge_profiles`.
+
+```python
+edge_zone         # width (µm) of the edge zone that is compared with the center
+edge_step         # step size (µm) of the profiles
+```
+
 ---
 
 ## Outputs
@@ -332,16 +343,20 @@ AnnData of later notebooks and then only uses the organoids that are still in it
   distance step: `Organoid_ID` (the row name in the feature table), `Crypt`, `crypt_length_um`,
   `distance_from_tip_um` (center of the step), `n_pixels` and one column per stain with the mean
   intensity above background. Not written if no organoid has a crypt.
+- **Edge profiles (`1_FeatureExtraction_EdgeProfiles_*.csv`)**, one row per organoid and distance
+  step: `Organoid_ID`, `distance_from_edge_um` (center of the step), `n_pixels` and one column per
+  stain with the mean intensity above background.
 - **AnnData (`.h5ad`)**, the input to notebook 2:
   - `X` — the numerical feature matrix
   - `obs` — per-object metadata: `Organoid_ID`, `Barcode`, `Well`, `Object`, `Medium`, `ABs`,
     `Cell_line`, `Other`, `PATH`, `Experiment_ID`, the ROI bounding box and centroid in µm, and
-    the `Staining_R{r}_Ch{n}` columns recording which stain sat on which channel
+    the `Staining_R{r}_Ch{n}` columns recording which stain sat on which channel, and one
+    `<stain>_focus` score per stain
   - `uns` — the configuration needed to re-open the images later: `stainings`,
     `thresholds_by_round`, `experiment_setup`, `folders` (the resolved `{barcode: folder}` map),
     `source_dir`, `table_name`, `label_name`, `pixel_spacing`, `pyramid_level`,
-    `rounds_to_extract`, `segmentation_round`, `table_dir`, `plot_dir`, and `crypt_profiles` (path
-    and settings of the crypt profile table)
+    `rounds_to_extract`, `segmentation_round`, `table_dir`, `plot_dir`, and `crypt_profiles` and
+    `edge_profiles` (path and settings of the profile tables)
   - `layers` — added by notebook 3: `transformed` (log1p or Yeo-Johnson, applied to the features in
     `uns["transformed_features"]`), and `z_scaled`, `robust_scaled`, `minmax_scaled` computed from it
 
@@ -376,11 +391,14 @@ Morphology features have no prefix, because they are measured once from the segm
 | Size / shape | `area`, `area_bbox`, `area_convex`, `axis_major_length`, `axis_minor_length`, `eccentricity`, `equivalent_diameter_area`, `extent`, `feret_diameter_max`, `perimeter`, `solidity`, `circularity`, `AxisRatio`, `aspectRatio_equivalentDiameter` |
 | Convexity | `concavity`, `concavity_count`, `asymmetry` |
 | Edge artefacts | `StraightEdge_longest`, `StraightEdge_longest_fraction` — high values flag objects clipped by a field border |
-| Crypts | `crypt_count`, `crypt_length_total`, `crypt_length_max` |
+| Crypts | `crypt_count`, `crypt_length_total`, `crypt_length_max`, `crypt_width_middle` and `crypt_width_neck` (mean µm over the crypts), `crypt_width_ratio` (middle / neck) |
 | Staining along the crypts (per stain) | `_mean_crypt` and `_mean_crypt_tip` (all crypt pixels / tip zone, minus background), `_crypt_tip_vs_rest` and `_crypt_vs_body` (-1 to 1, 0 = equal), `_crypt_peak_distance` (µm from the tip) |
 | Intensity (per stain) | `_min`, `_mean`, `_max`, `_std`, `_Q{q}` over all pixels in the mask |
 | Thresholded (per stain) | `_T_min/_T_mean/_T_max/_T_std/_T_Q{q}` over pixels above the stain threshold, plus `_area_T` (µm²), `_area_T_ratio`, `_asymmetry`, `_potency` (mean × thresholded area). All are 0 if no pixel is above the threshold |
 | Substructure (per stain) | `_substructures_count`, `_substructures_size` (mean µm²), `_substructures_intensity` — connected components of the thresholded signal **inside** the object |
+| Edge vs. center (per stain) | `_mean_edge` (edge zone, minus background), `_edge_vs_center` (-1 to 1, 0 = equal), `_relative_depth` (1 = even, below 1 = towards the edge, above 1 = towards the center) |
+| Double-positive (per stain pair) | `A--B_area_T_both` (µm²), `A--B_area_T_both_ratio` (share of the organoid), `A_share_in_B` (share of the A-positive area that is also B-positive) and `B_share_in_A` |
+| Focus (per stain, in `obs`) | `_focus` — sharpness, lower = more blurred. A quality measure, so not used for PCA, clustering or statistics |
 | Moments | `moments-*` and `{stain}_moments_weighted-*` from `regionprops` |
 | Co-localization | `R0__DAPI--R1__EPCAM_PearsonR` — Pearson correlation between every pair of (round, stain) intensity vectors within the mask |
 
@@ -398,6 +416,36 @@ Therefore `select_dimred_features` leaves them out of PCA, UMAP and clustering u
 has a value. If no control organoid of a plate has a crypt, they cannot be normalized and stay `NaN`
 in the scaled layers of that plate; the raw values remain in `X`. `1_FeatureLoading` does not have
 them.
+
+**Crypt width.** The width at a point of the crypt is the diameter of the largest circle that fits into
+the organoid there. `crypt_width_middle` is the median over the middle third of the crypt,
+`crypt_width_neck` the narrowest place in the third next to the body. A ratio of about 1 is a tube,
+above 1 a swollen crypt with a narrow neck, below 1 a crypt that widens towards the body. The width is
+`NaN` without crypts, with the same consequences as above.
+
+**Edge vs. center.** Background and (A - B) / (A + B) as for the crypts. The edge zone is `edge_zone`
+wide, but at most half of the organoid's depth, so small organoids also have a center. Crypts narrower
+than twice `edge_zone` belong completely to the edge. `_relative_depth` compares the mean distance of the
+staining from the edge with that of all pixels and does not depend on `edge_zone`.
+
+**Double-positive area.** Uses the stain thresholds (needs `do_thresholded_features`). If
+`A_share_in_B` equals `B_area_T_ratio`, the overlap is what two independent stainings would give.
+`A_share_in_B` is `NaN` if nothing is A-positive.
+
+**Focus.** Contrast of structures of 1-2 µm relative to structures of 4-8 µm, corrected for pixel noise,
+so it does not depend on the brightness. It depends on the staining pattern: compare it within one
+staining only, and choose the threshold from the images in `2_Filtering`. It is `NaN` if the staining is
+too weak or too even to assess.
+
+**Maximum intensity projections.** These features describe the projected image, not the tissue in 3D:
+- Cells above and below the center are projected onto it. A marker of all outer cells therefore gives an
+  even profile (`_edge_vs_center` about 0) and not a bright edge, and a dim lumen marker can be hidden.
+  Light loss in the depth makes the center look brighter. Compare conditions with organoids of
+  similar size.
+- Two markers in different cells above each other count as double-positive, so the overlap is an upper
+  limit.
+- Crypts pointing up or down are missed, and crypts lying above each other merge into one wider crypt.
+- A sharp plane hides blurred ones, so a low focus score means that no plane was in focus.
 
 `centroid-0` / `centroid-1` are the object's position inside its own crop. They carry no
 phenotype, so they are kept in `obs` as metadata rather than fed to PCA/UMAP/clustering.
