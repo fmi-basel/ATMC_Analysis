@@ -125,6 +125,8 @@ depth where it finds any.
 - Additional rounds may be intensity-only — no labels or tables of their own. Segmentation is
   assumed identical across rounds, and all rounds must be registered onto the same pixel grid;
   a mismatch between a round's image and the segmentation mask raises an error naming the object.
+- When `1_FeatureLoading` merges tables of several rounds, an object missing in one round keeps its
+  metadata (plate, well, condition) and gets `NaN` for that round's features.
 - A **round id is the `image_name` group inside each well**, i.e. the pipeline reads round `1`
   from `<plate>.zarr/<row>/<col>/1/`. Rounds are loaded with `ez_zarr.import_plate(..., image_name="1")`.
 
@@ -375,6 +377,9 @@ phenotype, so they are kept in `obs` as metadata rather than fed to PCA/UMAP/clu
 | `declares stain '...' on imaging channel N, but the image has only M channel(s)` | An `Imaging Channel` number in the layout exceeds the channels present. Remember the numbering is 1-based. |
 | `round R image has shape ... but the segmentation-round mask has shape ...` | The rounds are at different pixel sizes or are not registered onto a common grid. |
 | `KeyError` in the *Manual change* cell | `thresholds_to_change` names a round that is not in `rounds_to_extract`, or a stain that round does not have. Remove that entry. |
+| Wells flagged as `undecided` in notebook 3 | With 2 wells per condition, or without a majority of agreeing wells, plate QC cannot tell which well is the problem. These wells are never removed automatically; check them by eye and remove them yourself if needed. |
+| `conditions not tested, no control wells with the same ...` in notebook 3 | Phenotypic activity compares a condition only with control wells on its plate that match in all other condition columns. To compare e.g. every cell line with one control line, add the column to the control: `{"Medium": "Ctrl", "Cell_line": "WT"}`. |
+| `conditions have too few wells to reach p < 0.05` in notebook 3 | The permutation test has too few possible labelings, e.g. with 3 condition and 3 control wells on one plate. Use more control wells (or plates); testing many conditions needs more still, because p-values are FDR corrected. |
 | Some wells are skipped | Only wells annotated in **all four** layout sheets are processed. The per-plate summary printed during extraction says how many wells and objects were dropped and why. |
 | Fewer objects than expected | Objects whose mask is not a single connected component are skipped by design. The count appears in the per-plate summary. |
 | `outlier check and its plots skipped` in notebook 2 | The outlier check needs at least 10 organoids per plate and condition. Smaller groups are not assessed and their organoids are kept. |

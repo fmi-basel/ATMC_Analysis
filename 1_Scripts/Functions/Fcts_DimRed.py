@@ -916,7 +916,7 @@ def compute_tSNE(
 
         sc.tl.tsne(
             ad_sub,
-            use_rep=None if use_rep == "X" else use_rep,
+            use_rep=use_rep,  # "X" explicitly: with None, scanpy uses X_pca above 50 features
             n_pcs=None,
             perplexity=ppx,
             learning_rate=lr,
