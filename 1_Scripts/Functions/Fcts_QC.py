@@ -66,7 +66,9 @@ def normalize_groups(adata, group_by, control=None, transform_features=None, tra
     - Features that are NaN for every cell in a group (e.g. a staining not used on
       that plate) are skipped for that group and stay NaN.
     - A ValueError is raised if no control cells are found in a group, or if a
-      feature has values in a group but zero non-NaN control cells.
+      feature has values in a group but zero non-NaN control cells. Exception: features measured
+      along the crypts ("_crypt" in the name) stay NaN in that group, because controls without
+      crypts are a possible phenotype.
     """
 
     if isinstance(group_by, str):
@@ -172,6 +174,11 @@ def normalize_groups(adata, group_by, control=None, transform_features=None, tra
             if absent_features:
                 print(f"Group '{group}': {len(absent_features)} features have no values "
                       f"in this group and are left as NaN.")
+            no_control_crypts = [f for f in missing_features if "_crypt" in f]
+            missing_features = [f for f in missing_features if "_crypt" not in f]
+            if no_control_crypts:
+                print(f"Group '{group}': no control cell has crypts, so {len(no_control_crypts)} crypt staining "
+                      f"features cannot be normalized and are left as NaN. The raw values stay in adata.X.")
             if missing_features:
                 raise ValueError(
                     f"Group '{group}': the following features have values in the group but "

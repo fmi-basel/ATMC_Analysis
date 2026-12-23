@@ -264,7 +264,8 @@ quantiles_to_calc   # intensity quantiles computed per stain
 segmentation_round  # round holding the ROI table + labels (typically 0)
 rounds_to_extract   # rounds to measure intensities in, e.g. [0] or [0, 1, 2]
 do_moments_features / do_skeleton_features /
-do_thresholded_features / do_substructure_features   # feature groups on/off
+do_thresholded_features / do_substructure_features /
+do_crypt_intensity_features                          # feature groups on/off
 ```
 
 **Thresholds.** The threshold cells estimate one value per stain per round and show the
@@ -297,6 +298,20 @@ inside its mask, with the crypt skeleton (cyan), the crypt-free circle (green) a
 outline (white) drawn on top. Only organoids from wells imaged for that staining are sampled;
 `staining_cmap` and `staining_range` control how the staining is displayed.
 
+**Staining along the crypts.** With `do_crypt_intensity_features` (needs `do_skeleton_features`),
+every stain is measured along each crypt, over the full crypt width and by distance from the tip.
+A crypt runs from its tip to the neck, where it enters the largest circle that fits into the
+organoid. It follows the skeleton above, so tune those settings first.
+
+```python
+crypt_tip_zone    # length (µm) of the tip zone that is compared with the rest of the crypt
+crypt_step        # step size (µm) of the profiles; crypts shorter than this are skipped
+crypt_peak_blur   # sigma (µm) of the Gaussian blur used to find the peak area
+```
+
+The last cell plots the profiles per condition (`plot_crypt_profiles`). It also works on the
+AnnData of later notebooks and then only uses the organoids that are still in it.
+
 ---
 
 ## Outputs
@@ -313,6 +328,10 @@ outline (white) drawn on top. Only organoids from wells imaged for that staining
 
 - **Per-plate `.csv`**, one per barcode, plus a merged `.csv` over all plates. Filenames carry a
   timestamp; nothing is ever overwritten.
+- **Crypt profiles (`1_FeatureExtraction_CryptProfiles_*.csv`)**, one row per organoid, crypt and
+  distance step: `Organoid_ID` (the row name in the feature table), `Crypt`, `crypt_length_um`,
+  `distance_from_tip_um` (center of the step), `n_pixels` and one column per stain with the mean
+  intensity above background. Not written if no organoid has a crypt.
 - **AnnData (`.h5ad`)**, the input to notebook 2:
   - `X` — the numerical feature matrix
   - `obs` — per-object metadata: `Organoid_ID`, `Barcode`, `Well`, `Object`, `Medium`, `ABs`,
@@ -321,7 +340,8 @@ outline (white) drawn on top. Only organoids from wells imaged for that staining
   - `uns` — the configuration needed to re-open the images later: `stainings`,
     `thresholds_by_round`, `experiment_setup`, `folders` (the resolved `{barcode: folder}` map),
     `source_dir`, `table_name`, `label_name`, `pixel_spacing`, `pyramid_level`,
-    `rounds_to_extract`, `segmentation_round`, `table_dir`, `plot_dir`
+    `rounds_to_extract`, `segmentation_round`, `table_dir`, `plot_dir`, and `crypt_profiles` (path
+    and settings of the crypt profile table)
   - `layers` — added by notebook 3: `transformed` (log1p or Yeo-Johnson, applied to the features in
     `uns["transformed_features"]`), and `z_scaled`, `robust_scaled`, `minmax_scaled` computed from it
 
@@ -357,11 +377,27 @@ Morphology features have no prefix, because they are measured once from the segm
 | Convexity | `concavity`, `concavity_count`, `asymmetry` |
 | Edge artefacts | `StraightEdge_longest`, `StraightEdge_longest_fraction` — high values flag objects clipped by a field border |
 | Crypts | `crypt_count`, `crypt_length_total`, `crypt_length_max` |
+| Staining along the crypts (per stain) | `_mean_crypt` and `_mean_crypt_tip` (all crypt pixels / tip zone, minus background), `_crypt_tip_vs_rest` and `_crypt_vs_body` (-1 to 1, 0 = equal), `_crypt_peak_distance` (µm from the tip) |
 | Intensity (per stain) | `_min`, `_mean`, `_max`, `_std`, `_Q{q}` over all pixels in the mask |
 | Thresholded (per stain) | `_T_min/_T_mean/_T_max/_T_std/_T_Q{q}` over pixels above the stain threshold, plus `_area_T` (µm²), `_area_T_ratio`, `_asymmetry`, `_potency` (mean × thresholded area). All are 0 if no pixel is above the threshold |
 | Substructure (per stain) | `_substructures_count`, `_substructures_size` (mean µm²), `_substructures_intensity` — connected components of the thresholded signal **inside** the object |
 | Moments | `moments-*` and `{stain}_moments_weighted-*` from `regionprops` |
 | Co-localization | `R0__DAPI--R1__EPCAM_PearsonR` — Pearson correlation between every pair of (round, stain) intensity vectors within the mask |
+
+**Staining along the crypts.** The background is the median of the pixels outside all segmented
+objects in the organoid's crop. Every crypt counts equally in the organoid's value. Two regions are
+compared as (A - B) / (A + B), which stays finite if a stain is absent from one of them, and is 0 if
+both are within the background noise. For the peak, the staining is blurred (Gaussian,
+`crypt_peak_blur`); the peak area is the connected part of the crypt around the blurred maximum that
+reaches at least half of it, and its distance is the intensity-weighted mean distance of its pixels.
+A uniform stain has no distinct peak and gives about half the crypt length.
+
+These features are `NaN` for organoids without crypts, `_crypt_tip_vs_rest` also if every crypt is
+shorter than the tip zone, and `_crypt_peak_distance` also if the stain is not above the noise.
+Therefore `select_dimred_features` leaves them out of PCA, UMAP and clustering unless every organoid
+has a value. If no control organoid of a plate has a crypt, they cannot be normalized and stay `NaN`
+in the scaled layers of that plate; the raw values remain in `X`. `1_FeatureLoading` does not have
+them.
 
 `centroid-0` / `centroid-1` are the object's position inside its own crop. They carry no
 phenotype, so they are kept in `obs` as metadata rather than fed to PCA/UMAP/clustering.
