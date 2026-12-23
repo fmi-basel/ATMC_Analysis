@@ -1,4 +1,5 @@
 import matplotlib.pyplot as plt
+import math
 import re
 import scipy.ndimage
 import scipy.sparse
@@ -741,6 +742,10 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
     well-to-well variation of that feature on the plate. Wells with few organoids are therefore
     not flagged just for being noisy.
 
+    A strongly deviating well also shifts the reference of its replicates. In conditions with 3 or
+    more wells, it is therefore left out of the reference of the others (the most deviating well
+    first, then repeated), as long as the remaining wells are the majority.
+
     A well is flagged if
     - it has no organoids (wells listed in adata.uns["Outgrowth_DF"] by calculate_outgrowth),
     - its organoid count deviates from the other wells of its condition (|z| >= z_threshold;
@@ -751,6 +756,10 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
     - a staining is much dimmer than in the other wells of its condition (stain dropout:
       z <= -z_threshold and d <= dropout_delta in an intensity feature), or
     - it deviates in at least anomaly_fraction of the features (|z| >= z_threshold).
+
+    With 2 wells per condition, or without a majority of agreeing wells, a deviation does not tell
+    which well is the problem. Wells flagged only for this are marked as "undecided" and never
+    removed automatically.
 
     Position effects are estimated per feature by regressing d on being at the border of the used
     area (a used well next to the plate edge or to unused wells outside the layout; wells next to
@@ -780,13 +789,14 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
     plate_format (int, optional): Wells per plate (6, 12, 24, 48, 96, 384 or 1536). None infers the
         smallest standard format that contains all wells.
     remove_flagged (bool): Remove the organoids of flagged wells (recorded in
-        adata.uns["removed_organoids"]). If False, they are only marked.
+        adata.uns["removed_organoids"]), except undecided ones. If False, they are only marked.
     plot (bool): Plot the plate overview, the plate maps of features_to_plot and the position effects.
 
     Returns:
     adata (anndata.AnnData): With adata.uns["well_qc"] (one row per well with flag and reasons),
         adata.uns["position_effects"] (one row per feature) and adata.obs["well_qc_pass"] (False
-        for organoids in flagged wells; with remove_flagged, these organoids are removed).
+        for organoids in flagged wells; with remove_flagged, these organoids are removed unless
+        their well is undecided).
     """
     if isinstance(condition_cols, str):
         condition_cols = [condition_cols]
@@ -810,13 +820,13 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
     X = adata[:, features].X
     X = pd.DataFrame(np.asarray(X.toarray() if scipy.sparse.issparse(X) else X, dtype=np.float64),
                      columns=features)
-    delta, var = _well_deltas(X, plate, condition, well, min_organoids)
-    z = _deviation_scores(delta, var)
+    delta, z, dropout, unclear = _robust_well_deltas(X, plate, condition, well, min_organoids, intensity_features,
+                                                     z_threshold, dropout_delta, anomaly_fraction)
 
     wells = _well_table(adata, plate, well, condition, plate_col, well_col, control)
-    wells["count_z"] = _count_scores(wells, z_threshold)
+    wells["count_z"], count_unclear = _count_scores(wells, z_threshold)
+    unclear = unclear.reindex(wells.index, fill_value=False)
     assessed = z.notna().sum(axis=1)
-    dropout = (z[intensity_features] <= -z_threshold) & (delta[intensity_features] <= dropout_delta)
     wells = wells.join(pd.DataFrame({
         "features_assessed": assessed,
         "deviating_fraction": (z.abs() >= z_threshold).sum(axis=1) / assessed.where(assessed > 0),
@@ -827,20 +837,28 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
     wells["features_assessed"] = wells["features_assessed"].fillna(0).astype(int)
     wells[["stain_dropout", "top_features"]] = wells[["stain_dropout", "top_features"]].fillna("")
 
-    reasons = []
+    reasons, undecided = [], []
     for w in wells.itertuples():
-        r = []
+        r, clear = [], []  # clear: whether each reason shows that this well is the problem, not a replicate
         if w.n_organoids == 0:
             r.append("no organoids")
+            clear.append(True)
         if abs(w.count_z) >= z_threshold:
             r.append(f"{'low' if w.count_z < 0 else 'high'} organoid count (z={w.count_z:+.1f})")
+            clear.append(not count_unclear[w.Index])
         if w.stain_dropout:
             r.append(f"stain dropout: {w.stain_dropout}")
+            clear.append(not unclear[w.Index])  # a too bright replicate looks the same
         if w.deviating_fraction >= anomaly_fraction:
             r.append(f"deviates in {w.deviating_fraction:.0%} of features, most: {w.top_features}")
+            clear.append(not unclear[w.Index])
+        undecided.append(bool(r) and not any(clear))
+        if undecided[-1]:
+            r.append("undecided: too few agreeing wells to tell which one is the problem")
         reasons.append("; ".join(r))
     wells["reasons"] = reasons
     wells["flagged"] = wells["reasons"] != ""
+    wells["undecided"] = undecided
 
     geometry, shape = _well_geometry(wells.index, plate_format)
     wells = wells.join(geometry[["row", "col"]])
@@ -849,7 +867,7 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
     adata.obs["well_qc_pass"] = ~pd.MultiIndex.from_arrays([plate, well]).isin(wells.index[wells.flagged])
     adata.uns["well_qc"] = wells.reset_index()[[
         "plate", "well", "condition", "control", "n_organoids", "n_measured", "count_z", "features_assessed",
-        "deviating_fraction", "stain_dropout", "top_features", "flagged", "reasons",
+        "deviating_fraction", "stain_dropout", "top_features", "flagged", "undecided", "reasons",
     ]]
     adata.uns["position_effects"] = effects
 
@@ -869,8 +887,10 @@ def plate_qc(adata, condition_cols=("Medium", "Cell_line", "ABs", "Other"), plat
         _plot_position_effects(effects)
 
     if remove_flagged:
-        keep = adata.obs["well_qc_pass"].to_numpy()
-        print(f"Removed {(~keep).sum()} organoids in {wells['flagged'].sum()} flagged wells.")
+        to_remove = wells["flagged"] & ~wells["undecided"]
+        keep = ~pd.MultiIndex.from_arrays([plate, well]).isin(wells.index[to_remove])
+        print(f"Removed {(~keep).sum()} organoids in {to_remove.sum()} flagged wells."
+              + (f" Kept {wells['undecided'].sum()} undecided wells; check them by eye." if wells["undecided"].any() else ""))
         reasons = wells["reasons"].reindex(pd.MultiIndex.from_arrays([plate, well])).fillna("").to_numpy()
         adata = remove_organoids(adata, ~keep, "plate_qc", "flagged well: " + reasons.astype(object))
     return adata
@@ -906,6 +926,66 @@ def _well_deltas(X, plate, condition, well, min_organoids):
     delta, var = delta.mask(too_few), var.mask(too_few)
     delta.index.names = var.index.names = ["plate", "well"]
     return delta, var
+
+
+def _robust_well_deltas(X, plate, condition, well, min_organoids, intensity_features, z_threshold, dropout_delta,
+                        anomaly_fraction):
+    """
+    Cliff's delta and z per well and feature as in _well_deltas and _deviation_scores, but without
+    deviating wells in the reference of their replicates; see plate_qc.
+
+    While a condition with 3 or more reference wells has deviating ones, the one with the largest mean
+    |z| leaves the reference. If that would leave no majority, all wells of the condition are used.
+
+    Returns delta, z and stain dropout (wells x features), and per well whether a deviation is unclear,
+    i.e. rests on a single other well or on a condition without a majority.
+    """
+    keys = pd.DataFrame({"plate": plate, "well": well, "condition": condition})
+    group_of = keys.groupby(["plate", "well"])["condition"].first()
+    groups = [g.index for _, g in group_of.groupby([group_of.index.get_level_values("plate"), group_of.to_numpy()])]
+    rows_of = keys.groupby(["plate", "well"]).indices
+
+    def deltas(index):
+        rows = np.concatenate([rows_of[w] for w in index])
+        return _well_deltas(X.iloc[rows].reset_index(drop=True), plate[rows], condition[rows], well[rows], min_organoids)
+
+    def score():
+        z = _deviation_scores(delta, var)
+        dropout = (z[intensity_features] <= -z_threshold) & (delta[intensity_features] <= dropout_delta)
+        fraction = (z.abs() >= z_threshold).sum(axis=1) / z.notna().sum(axis=1).clip(lower=1)
+        return z, dropout, (fraction >= anomaly_fraction) | dropout.any(axis=1), z.abs().mean(axis=1)
+
+    delta, var = _well_deltas(X, plate, condition, well, min_organoids)
+    delta_all, var_all = delta.copy(), var.copy()
+    reference = {i: list(index) for i, index in enumerate(groups)}
+    no_majority = set()
+    while True:
+        z, dropout, deviates, strength = score()
+        changed = False
+        for i, index in enumerate(groups):
+            if i in no_majority or len(reference[i]) < 3 or not deviates[reference[i]].any():
+                continue
+            changed = True
+            candidates = strength[reference[i]][deviates[reference[i]]]
+            reference[i].remove(candidates.idxmax())
+            if 2 * len(reference[i]) <= len(index):
+                no_majority.add(i)
+                reference[i] = list(index)
+                delta.loc[index], var.loc[index] = delta_all.loc[index], var_all.loc[index]
+                continue
+            new_delta, new_var = deltas(reference[i])
+            for w in index.difference(reference[i]):  # wells left out: each against the reference
+                d, v = deltas(reference[i] + [w])
+                new_delta.loc[w, :], new_var.loc[w, :] = d.loc[w], v.loc[w]
+            delta.loc[index], var.loc[index] = new_delta.loc[index], new_var.loc[index]
+        if not changed:
+            break
+
+    unclear = pd.Series(False, index=delta.index)
+    for i, index in enumerate(groups):
+        n_others = len(reference[i]) - index.isin(reference[i])
+        unclear[index] = (n_others < 2) | (i in no_majority)
+    return delta, z, dropout, unclear
 
 
 def _deviation_scores(delta, var):
@@ -963,6 +1043,9 @@ def _count_scores(wells, z_threshold):
     wells, the median of the 2 others is their mean, and next to a well with few organoids its
     normal replicates would look high. If no other well agrees (2 wells, or no majority, e.g. 2
     high and 2 low wells), all other wells are used.
+
+    Returns the scores, and per well whether a deviation is unclear, i.e. does not tell which well is
+    the problem (fewer than 2 other wells agree).
     """
     log_n = np.log1p(wells["n_organoids"].astype(float))
     with_organoids = wells[(wells["n_organoids"] > 0) & (wells["condition"] != "unknown")]
@@ -976,13 +1059,15 @@ def _count_scores(wells, z_threshold):
     spread = (residual - residual.groupby(by_plate).transform("median")).abs().groupby(by_plate).transform("median")
     scale = (spread * 1.4826).where(spread > 0)
 
+    unclear = pd.Series(False, index=wells.index)
     for index in groups:
         values = log_n.loc[index].to_numpy()
         agree = np.abs(values - np.median(values)) < z_threshold * scale.loc[index].to_numpy()
         reference = [np.delete(values, i)[np.delete(agree, i)] if np.delete(agree, i).any() else np.delete(values, i)
                      for i in range(len(values))]
         residual.loc[index] = values - [np.median(r) for r in reference]
-    return residual / scale
+        unclear.loc[index] = agree.sum() - agree < 2
+    return residual / scale, unclear
 
 
 def _top_features(z, delta, n=3):
@@ -1107,6 +1192,7 @@ def _print_plate_qc(wells, effects, z_threshold, anomaly_fraction, n_features):
     n_plates = wells.index.get_level_values("plate").nunique()
     flagged = wells[wells["flagged"]]
     counts = {
+        "undecided": flagged["undecided"].sum(),
         "no organoids": (flagged["n_organoids"] == 0).sum(),
         "organoid count": (flagged["count_z"].abs() >= z_threshold).sum(),
         "stain dropout": (flagged["stain_dropout"] != "").sum(),
@@ -1625,13 +1711,28 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
 
     Phenotypic activity (mAP): each well's profile is the average rank-based normal score of its
     organoids in every feature (scores within the plate, robust to outliers and heterogeneous
-    organoids), relative to the control wells of its plate and reduced to the principal components
-    covering `variance` of the variance. For each well of a condition, the other wells of that
-    condition and the control wells on the same plate are ranked by profile similarity (cosine);
-    the average precision (AP) measures how well the condition's own wells rank on top. The mean AP
-    over all wells of a condition (mAP; 1 = always on top) is compared with a permutation null
-    (condition and control labels shuffled within each plate); p-values are FDR corrected over
-    conditions. This is the mAP framework of image-based profiling (Kalinin et al., 2024).
+    organoids), relative to its plate and matched group (see below) and reduced to the principal
+    components covering `variance` of the variance. A condition is only compared with the matched control wells on its plate, i.e.
+    those with the same value in every condition column that is not a key of `control` (e.g. the same
+    Cell_line, ABs and Other for {"Medium": "Ctrl"}), so that a cell line difference does not count
+    as an effect of the medium. For each well of a condition, the other wells of that condition and
+    the matched control wells are ranked by profile similarity (cosine, relative to the mean of all
+    these wells); the average precision (AP) measures how well the condition's own wells rank on
+    top. The mean AP over all wells of a condition (mAP; 1 = always on top) is compared with a
+    permutation null (condition and control labels shuffled within each plate); p-values are FDR
+    corrected over conditions. This follows the mAP framework of image-based profiling (Kalinin et
+    al., 2024), except that profiles are not centered on the control wells: that depends on the
+    labels, so the permutation null would not hold and inactive conditions would come out active.
+
+    Distance to the control (for few replicates, e.g. triplicates, where the permutations cannot reach
+    significance): difference between a condition and its matched control wells on the same plates, in
+    SDs of the replicates and over the principal components, with an F-test (Hotelling's T2). The
+    replicate spread is pooled over all conditions, so 2 or 3 wells per condition are enough, for any
+    number of control wells and plates, also if these differ between conditions. This assumes a similar
+    spread in all conditions: one that varies much more than the others can come out active without an
+    effect. With several plates, an effect must also be larger than the variation between plates
+    (plate_based). On a single plate, differences specific to that plate cannot be told from an effect.
+    The distance is above 0 even without an effect; compare it with distance_chance_95.
 
     Assay window (only with positive_control): per feature and plate, the Z'-factor
     1 - 3 (SD_pos + SD_neg) / |mean_pos - mean_neg| and the SSMD
@@ -1642,7 +1743,8 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
 
     Parameters:
     adata (anndata.AnnData): The AnnData object.
-    control (dict): Negative control cells as in normalize_groups.
+    control (dict): Negative control cells as in normalize_groups. A column that is a key here is
+        not matched: {"Medium": "Ctrl", "Cell_line": "WT"} compares every cell line with WT.
     condition_cols (list of str): Columns in adata.obs that together define a condition.
     plate_col, well_col (str): Columns in adata.obs with the plate ID and the well name.
     features (list of str, optional): Features to use. None uses all features without missing values.
@@ -1654,7 +1756,8 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
     plot (bool): Plot the mAP per condition, and the assay window of the strongest features.
 
     Returns:
-    adata (anndata.AnnData): With adata.uns["phenotypic_activity"] (one row per condition) and,
+    adata (anndata.AnnData): With adata.uns["phenotypic_activity"] (one row per condition; mAP, p, fdr
+        and active from the permutation test, distance_* from the distance; NaN if not testable) and,
         with a positive control, adata.uns["assay_window"] (one row per feature).
     """
     cols = [c for c in condition_cols if c in adata.obs.columns]
@@ -1662,33 +1765,42 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
     M = profiles.to_numpy()
     plates = info.index.get_level_values("plate")
     is_control = info["control"].to_numpy()
+    # Condition columns not set by the control: control wells must match a condition in these
+    match_cols = [c for c in cols if c not in control]
+    match = pd.Series(_condition_labels(adata.obs, match_cols)).groupby(
+        [adata.obs[plate_col].astype(str).to_numpy(), adata.obs[well_col].astype(str).to_numpy()]).first().to_numpy()
+    # Centering must not depend on the condition or control labels, or the permutation null is invalid
+    usable = np.zeros(len(M), dtype=bool)
     for p in plates.unique():
-        rows = np.asarray(plates == p)
-        M[rows] = M[rows] - M[rows & is_control].mean(axis=0) if (rows & is_control).any() else np.nan
-    usable = ~np.isnan(M).any(axis=1)
-    coords = np.full((len(M), 0), np.nan)
-    if usable.any():
-        coords = M @ _pca_basis(M[usable], variance).T
-    norms = np.linalg.norm(coords, axis=1, keepdims=True)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        unit = coords / norms
+        on_plate = np.asarray(plates == p)
+        usable[on_plate] = is_control[on_plate].any()
+        for m in set(match[on_plate]):  # per matched group, so that e.g. cell lines do not dominate the PCA
+            rows = on_plate & (match == m)
+            M[rows] -= M[rows].mean(axis=0)
+    coords = M @ _pca_basis(M[usable], variance).T if usable.any() else np.zeros((len(M), 0))
 
     rng = np.random.default_rng(seed)
-    results = {}
+    results, unmatched, too_few = {}, [], []
     labels = info["condition"].to_numpy()
     for cond in sorted(set(labels[~is_control])):
         obs_sum, obs_n = 0.0, 0
         null_sum, null_n = np.zeros(n_permutations), np.zeros(n_permutations)
-        n_wells, n_plates = 0, 0
+        n_wells, n_plates, has_match, n_labelings = 0, 0, False, 1
         for p in plates.unique():
             on_plate = np.asarray(plates == p) & usable
             cond_idx = np.flatnonzero(on_plate & (labels == cond) & ~is_control)
-            ctrl_idx = np.flatnonzero(on_plate & is_control)
+            if len(cond_idx) == 0:
+                continue
+            ctrl_idx = np.flatnonzero(on_plate & is_control & (match == match[cond_idx[0]]))
+            has_match |= len(ctrl_idx) > 0
             if len(cond_idx) < 2 or len(ctrl_idx) < 1:
                 continue
-            idx = np.r_[cond_idx, ctrl_idx]
-            similarity = unit[idx] @ unit[idx].T
-            is_cond = np.r_[np.ones(len(cond_idx), dtype=bool), np.zeros(len(ctrl_idx), dtype=bool)]
+            idx = rng.permutation(np.r_[cond_idx, ctrl_idx])  # random order, so that ties favor no label
+            unit = coords[idx] - coords[idx].mean(axis=0)  # same center for every labeling
+            with np.errstate(invalid="ignore", divide="ignore"):
+                unit = unit / np.linalg.norm(unit, axis=1, keepdims=True)
+            similarity = unit @ unit.T
+            is_cond = np.isin(idx, cond_idx)
             ap = _average_precisions(similarity, is_cond[None, :])
             ap_null = _average_precisions(similarity, rng.permuted(np.tile(is_cond, (n_permutations, 1)), axis=1))
             obs_sum += np.nansum(ap)
@@ -1697,20 +1809,53 @@ def phenotypic_activity(adata, control, condition_cols=_DEFAULT_CONDITIONS, plat
             null_n += np.sum(~np.isnan(ap_null), axis=1)
             n_wells += len(cond_idx)
             n_plates += 1
+            n_labelings *= math.comb(len(idx), len(cond_idx))
+        if not has_match:
+            unmatched.append(cond)
         if obs_n == 0:
             continue
         observed, null = obs_sum / obs_n, null_sum / null_n
         results[cond] = {"mAP": observed, "chance_mAP": null.mean(), "chance_95": np.quantile(null, 0.95),
-                         "p": (1 + np.sum(null >= observed)) / (1 + n_permutations),
+                         "p": (1 + np.sum(null >= observed - 1e-9)) / (1 + n_permutations),
                          "n_wells": n_wells, "n_plates": n_plates}
+        # Even the best labeling is not rare enough (several can be equally good)
+        if 1 / n_labelings >= 0.05 or np.mean(null >= null.max() - 1e-9) > 0.05:
+            too_few.append(cond)
     activity = pd.DataFrame.from_dict(results, orient="index")
+    distances = _control_distances(M, plates, match, labels, is_control, variance)
     if len(activity):
         activity["fdr"] = scipy.stats.false_discovery_control(activity["p"])
+    if len(distances):
+        distances["distance_fdr"] = scipy.stats.false_discovery_control(distances["distance_p"])
+    n_map, n_distance = len(activity), len(distances)
+    activity = distances.combine_first(activity)
+    if len(activity):
+        first = ["distance", "distance_chance_95", "distance_p", "distance_fdr", "mAP", "chance_mAP", "chance_95", "p", "fdr"]
+        activity = activity.reindex(columns=first + [c for c in activity.columns if c not in first])
+        activity["distance_active"] = activity["distance_fdr"] < 0.05
         activity["active"] = activity["fdr"] < 0.05
-        activity = activity.sort_values("mAP", ascending=False)
+        activity["plate_based"] = activity["plate_based"].eq(True) if n_distance else False  # no NaN, to be saved
+        activity = activity.sort_values(["distance", "mAP"], ascending=False)
     adata.uns["phenotypic_activity"] = activity
-    print(f"Phenotypic activity: {int(activity['active'].sum()) if len(activity) else 0} of {len(activity)} "
-          f"conditions differ reproducibly from the control (mAP, FDR < 5%). See adata.uns['phenotypic_activity'].")
+    n_active = activity[["distance_active", "active"]].sum() if len(activity) else {"distance_active": 0, "active": 0}
+    print(f"Phenotypic activity (FDR < 5%): {n_active['distance_active']} of {n_distance} conditions differ from the "
+          f"control by distance, {n_active['active']} of {n_map} by mAP. See adata.uns['phenotypic_activity'].")
+    if unmatched:
+        print(f"{len(unmatched)} conditions not tested, no control wells with the same {', '.join(match_cols) or 'plate'} "
+              f"on their plate: {'; '.join(unmatched)}. To compare them with other controls on purpose, add the "
+              f"differing column to control, e.g. {{'Cell_line': 'WT'}}.")
+
+    if too_few:
+        print(f"{len(too_few)} conditions have too few wells to reach p < 0.05 by mAP, whatever their effect: "
+              f"{'; '.join(too_few)}." + (" Use the distance instead." if set(too_few) & set(distances.index) else ""))
+    untested = sorted(set(labels[~is_control]) - set(distances.index) - set(unmatched))
+    if untested:
+        print(f"{len(untested)} conditions not tested by distance, fewer than 2 wells or 2 matched control wells, or too few "
+              f"replicates in total to estimate their spread: {'; '.join(untested)}.")
+    if n_distance and not distances["plate_based"].all():
+        print(f"{(~distances['plate_based']).sum()} conditions tested by distance against the spread between wells only (one plate, or "
+              f"too few plates and conditions): a difference specific to a plate would also count as an effect. "
+              f"See the column plate_based.")
 
     window = None
     if positive_control is not None:
@@ -2112,28 +2257,100 @@ def _plot_empty_regions(x, y, plate, well, width, height, grid, flagged, counts,
     plt.show()
 
 
+def _control_distances(M, plates, match, labels, is_control, variance=0.9):
+    """
+    Distance of each condition from its matched control wells on the same plates, in SDs of the
+    replicates, with an F-test (Hotelling's T2); see phenotypic_activity.
+
+    Conditions on several plates are tested twice, with the wells and with the plate means as
+    replicates, and the less significant result counts: wells of one plate share plate-specific
+    differences and are then not independent, while plate means ignore how many wells they rest on.
+
+    Returns one row per condition with 2 or more wells and 2 or more matched control wells on its
+    plates, provided that the replicate spread can be estimated (2 or more residual degrees of freedom).
+    """
+    block = pd.Series(list(zip(plates, match))).factorize()[0]
+    rows = pd.Series(is_control).groupby(block).transform("any").to_numpy()  # only plates with matched controls
+    if not rows.any():
+        return pd.DataFrame()
+    M, block, is_control = M[rows], block[rows], is_control[rows]
+    labels = np.where(is_control, "", np.asarray(labels, dtype=object)[rows])  # "" = control
+    by_wells = _distance_test(M, block, labels, variance)
+    cells = pd.DataFrame(M).groupby([block, labels]).mean()
+    by_plates = _distance_test(cells.to_numpy(), cells.index.get_level_values(0).to_numpy(),
+                               cells.index.get_level_values(1).to_numpy(), variance)
+    results = {}
+    for cond, row in by_wells.items():
+        wells = labels == cond
+        n_control = (is_control & np.isin(block, block[wells])).sum()
+        if wells.sum() < 2 or n_control < 2:
+            continue
+        n_plates = len(set(block[wells]))
+        plate_based = n_plates > 1 and cond in by_plates
+        if plate_based and by_plates[cond]["distance_p"] > row["distance_p"]:
+            row = by_plates[cond]
+        results[cond] = {**row, "plate_based": plate_based, "n_wells": int(wells.sum()),
+                         "n_control_wells": int(n_control), "n_plates": n_plates}
+    return pd.DataFrame.from_dict(results, orient="index")
+
+
+def _distance_test(M, block, labels, variance):
+    """
+    Hotelling's T2 of every condition against the control (label ""), over the principal components
+    of M (rows: replicates). Linear model with one offset per block (plate x matched group), so that
+    comparisons stay within the plate, and one effect per condition; its residuals, pooled over all
+    conditions, give the replicate spread. At most one component per 4 residual degrees of freedom is
+    used, so that the spread stays estimable. Returns {condition: results}, empty if it is not.
+    """
+    conditions = sorted(set(labels) - {""})
+    design = np.column_stack([block == b for b in np.unique(block)] + [labels == c for c in conditions]).astype(float)
+    df = len(M) - design.shape[1]
+    if df < 2:
+        return {}
+    solve = np.linalg.pinv(design)
+    M = M - pd.DataFrame(M).groupby(block).transform("mean").to_numpy()
+    coords = M @ _pca_basis(M, variance)[:max(1, df // 4)].T
+    d = coords.shape[1]
+    effects = solve @ coords
+    residuals = coords - design @ effects
+    spread_inv = np.linalg.pinv(residuals.T @ residuals / df)
+    results = {}
+    for i, cond in enumerate(conditions, start=design.shape[1] - len(conditions)):
+        t2 = effects[i] @ spread_inv @ effects[i]
+        scale = (df - d + 1) / (df * d * np.sum(solve[i] ** 2))  # sum: variance of the effect / of one replicate
+        results[cond] = {"distance": np.sqrt(t2),
+                         "distance_chance_95": np.sqrt(scipy.stats.f.ppf(0.95, d, df - d + 1) / scale),
+                         "distance_p": scipy.stats.f.sf(t2 * scale, d, df - d + 1)}
+    return results
+
+
 def _plot_activity(activity):
-    df = activity.sort_values("mAP")
+    """Distance and mAP per condition, each with its 95th percentile by chance."""
+    df = activity.sort_values(["distance", "mAP"], na_position="first")
     y = np.arange(len(df))
-    color = np.where(df["active"], _BLUE, _GRAY)
     row_height = 0.2 if len(df) <= 30 else 0.13
-    fig, ax = plt.subplots(figsize=(6, 1.3 + row_height * len(df)), layout="constrained")
-    ax.scatter(df["chance_95"], y, marker="|", s=60, color=_INK_SECONDARY, zorder=2)
-    ax.scatter(df["mAP"], y, s=22, c=list(color), edgecolors="white", linewidths=0.5, zorder=3)
-    ax.set_yticks(y, df.index)
-    ax.tick_params(axis="y", length=0)
-    ax.spines["left"].set_visible(False)
-    ax.set_xlim(0, 1.02)
-    ax.set_ylim(-0.5, len(df) - 0.5)
-    ax.grid(axis="x", color=_GRID, linewidth=0.6)
-    ax.set_axisbelow(True)
-    ax.set_xlabel("mAP (retrieving the condition's own wells among its wells and the control wells)")
+    fig, axes = plt.subplots(1, 2, figsize=(10, 1.5 + row_height * len(df)), sharey=True, layout="constrained")
+    panels = [("distance", "distance_chance_95", "distance_active", "Distance to the control (SD of replicates)"),
+              ("mAP", "chance_95", "active", "mAP (own wells ranked before control wells)")]
+    for ax, (value, chance, active, xlabel) in zip(axes, panels):
+        ax.scatter(df[chance], y, marker="|", s=60, color=_INK_SECONDARY, zorder=2)
+        ax.scatter(df[value], y, s=22, c=list(np.where(df[active], _BLUE, _GRAY)), edgecolors="white",
+                   linewidths=0.5, zorder=3)
+        ax.tick_params(axis="y", length=0)
+        ax.spines["left"].set_visible(False)
+        ax.set_xlim(left=0)
+        ax.grid(axis="x", color=_GRID, linewidth=0.6)
+        ax.set_axisbelow(True)
+        ax.set_xlabel(xlabel)
+    axes[0].set_yticks(y, df.index)
+    axes[0].set_ylim(-0.5, len(df) - 0.5)
+    axes[1].set_xlim(0, 1.02)
     handles = [Line2D([], [], linestyle="", marker="o", color=_BLUE, label="active (FDR < 5%)"),
                Line2D([], [], linestyle="", marker="o", color=_GRAY, label="not active"),
                Line2D([], [], linestyle="", marker="|", markersize=8, color=_INK_SECONDARY,
                       label="95th percentile by chance")]
     fig.legend(handles=handles, loc="outside lower center", ncol=3, frameon=False)
-    fig.suptitle("Phenotypic activity: which conditions differ reproducibly from the control")
+    fig.suptitle("Phenotypic activity: which conditions differ from the control")
     plt.show()
 
 

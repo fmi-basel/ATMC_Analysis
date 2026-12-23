@@ -2445,6 +2445,25 @@ def merge_feature_tables_from_zarr(
 
     return ad_all
 
+def _merge_round_obs(obs_list, obs_names):
+    """Combine the obs of several rounds, taking each object's metadata from any round that has it.
+
+    Keeps the columns that exist in every round and agree for the objects the rounds share;
+    round-specific ones (e.g. PATH, Multiplexing_Round) are dropped.
+    """
+    categorical = obs_list[0].select_dtypes("category").columns
+    # Compare values, not categories: these differ if e.g. a whole well is missing in one round
+    obs_list = [o.astype({c: object for c in o.select_dtypes("category")}) for o in obs_list]
+    merged = obs_list[0]
+    for obs in obs_list[1:]:
+        shared = merged.index.intersection(obs.index)
+        same = [c for c in merged.columns if c in obs.columns and merged.loc[shared, c].equals(obs.loc[shared, c])]
+        merged = pd.concat([merged[same], obs.loc[obs.index.difference(shared, sort=False), same]])
+    # Without any shared object, round-specific columns cannot be told apart by their values
+    merged = merged.reindex(obs_names).drop(columns=["PATH", "Multiplexing_Round"], errors="ignore")
+    return merged.astype({c: "category" for c in merged.columns.intersection(categorical)})
+
+
 def merge_feature_tables_from_zarr_rounds(
     source: str,
     folder: list[str],
@@ -2536,6 +2555,8 @@ def merge_feature_tables_from_zarr_rounds(
 
         # join='outer' unions obs_names and fills missing values with NaN
         ad_all = ad.concat(ad_list, axis=1, merge="same", join="outer")
+        # concat drops every obs column as soon as one object is missing in a round
+        ad_all.obs = _merge_round_obs([ad_r.obs for ad_r in ad_list], ad_all.obs_names)
 
     ad_all.uns = ad_list[0].uns.copy()
     ad_all.uns["multiplexing_rounds"] = [int(r) for r in rounds]
