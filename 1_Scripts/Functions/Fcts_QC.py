@@ -22,6 +22,10 @@ QUALITY CONTROL FUNCTIONS
 """
 
 
+# Parts of the names of features that are NaN in organoids without crypts or without a positive staining
+_CONDITIONAL_FEATURES = ("_crypt", "crypt_width_", "_share_in_")
+
+
 def normalize_groups(adata, group_by, control=None, transform_features=None, transform="log1p",
                      skew_threshold=0.5):
     """
@@ -66,9 +70,9 @@ def normalize_groups(adata, group_by, control=None, transform_features=None, tra
     - Features that are NaN for every cell in a group (e.g. a staining not used on
       that plate) are skipped for that group and stay NaN.
     - A ValueError is raised if no control cells are found in a group, or if a
-      feature has values in a group but zero non-NaN control cells. Exception: features measured
-      along the crypts ("_crypt" in the name) stay NaN in that group, because controls without
-      crypts are a possible phenotype.
+      feature has values in a group but zero non-NaN control cells. Exception: features that only
+      exist in organoids with crypts or with a positive staining (_CONDITIONAL_FEATURES) stay NaN
+      in that group, because controls without them are a possible phenotype.
     """
 
     if isinstance(group_by, str):
@@ -174,11 +178,12 @@ def normalize_groups(adata, group_by, control=None, transform_features=None, tra
             if absent_features:
                 print(f"Group '{group}': {len(absent_features)} features have no values "
                       f"in this group and are left as NaN.")
-            no_control_crypts = [f for f in missing_features if "_crypt" in f]
-            missing_features = [f for f in missing_features if "_crypt" not in f]
-            if no_control_crypts:
-                print(f"Group '{group}': no control cell has crypts, so {len(no_control_crypts)} crypt staining "
-                      f"features cannot be normalized and are left as NaN. The raw values stay in adata.X.")
+            conditional = [f for f in missing_features if any(name in f for name in _CONDITIONAL_FEATURES)]
+            missing_features = [f for f in missing_features if f not in conditional]
+            if conditional:
+                print(f"Group '{group}': no control cell has crypts or a positive staining, so {len(conditional)} "
+                      f"features that need them cannot be normalized and are left as NaN. The raw values stay "
+                      f"in adata.X.")
             if missing_features:
                 raise ValueError(
                     f"Group '{group}': the following features have values in the group but "

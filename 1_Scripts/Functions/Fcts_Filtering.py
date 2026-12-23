@@ -62,6 +62,52 @@ def filter_organoids_by(ad, feature, values, channel, pyramid_level=1, add_bound
     return remove_organoids(ad, remove, "filter_organoids_by", reason)
 
 
+def filter_blurred_organoids(ad, channel, min_focus=None, pyramid_level=0, rows=3, cols=9):
+    """
+    Show the focus scores of a staining, with example organoids from blurred to sharp, and optionally
+    remove the blurred ones.
+
+    The scale depends on the staining and organoid type, so there is no universal threshold: choose
+    min_focus from the images, separately for each staining. Organoids without a score (staining not
+    imaged, or too weak to assess) are kept. See focus_score in Fcts_FE.
+
+    Parameters:
+    - ad (anndata.AnnData): Input AnnData object; left unchanged.
+    - channel (str): Staining, e.g. "R0__DAPI"; its scores are in ad.obs["R0__DAPI_focus"].
+    - min_focus (float or None): Remove organoids with a lower score. None: only show the scores.
+    - pyramid_level (int): Pyramid level of the images; blur is only visible at high resolution.
+    - rows, cols (int): Size of the image gallery.
+
+    Returns:
+    - ad (anndata.AnnData): Without the removed organoids, recorded in ad.uns["removed_organoids"].
+    """
+    feature = f"{channel}_focus"
+    if feature not in ad.obs.columns:
+        raise ValueError(f"No focus scores for '{channel}' in ad.obs. Rerun 1_FeatureExtraction with "
+                         f"do_focus_scores = True. Available: {[c for c in ad.obs.columns if c.endswith('_focus')]}")
+    scores = ad.obs[feature].astype(float)
+    ranked = scores.dropna().sort_values()
+    if ranked.empty:
+        print(f"No organoid has a focus score for {channel}.")
+        return ad
+
+    fig, ax = plt.subplots(figsize=(5, 2.4), layout="constrained")
+    ax.hist(ranked, bins=60, color=_BLUE)
+    if min_focus is not None:
+        ax.axvline(min_focus, color=_INK_SECONDARY, linewidth=0.8, linestyle=(0, (3, 2)))
+    ax.set_xlabel(f"Focus score of {channel} (lower: more blurred)")
+    ax.set_ylabel("organoids")
+    plt.show()
+    # Evenly spaced ranks, so that the gallery covers the whole range
+    shown = ranked.iloc[np.unique(np.linspace(0, len(ranked) - 1, rows * cols).astype(int))]
+    _plot_organoid_images(ad, shown.index, [f"focus: {v:.2f}" for v in shown], f"{channel}, from blurred to sharp",
+                          channel, pyramid_level, max_rows=rows, cols=cols)
+    if min_focus is None:
+        print("min_focus is None: no organoids removed.")
+        return ad
+    return filter_organoids_by(ad, feature, (min_focus, None), channel, pyramid_level)
+
+
 def calculate_outgrowth(ad, n_seeded):
     """
     Calculate outgrowth efficiency for each well.
