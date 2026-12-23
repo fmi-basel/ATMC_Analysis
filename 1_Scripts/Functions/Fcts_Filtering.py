@@ -250,7 +250,10 @@ def find_outlier_organoids(adata, condition_cols=_DEFAULT_CONDITIONS, plate_col=
         print("Most frequent most-extreme feature of the outliers: "
               + ", ".join(f"{f} ({n})" for f, n in drivers.head(5).items()) + ".")
 
-    if plot:
+    if plot and np.isnan(lof).all():
+        # Without any score there is nothing to plot, and an all-zero plate map would look like a pass
+        print(f"No plate x condition group has {min_group_size} or more organoids: outlier check and its plots skipped.")
+    elif plot:
         wells, shape = _map_wells(adata, plate_col, well_col, condition_cols, plate_format=plate_format)
         share = pd.Series(outlier).groupby([plate, adata.obs[well_col].astype(str).to_numpy()]).mean()
         share.index.names = ["plate", "well"]

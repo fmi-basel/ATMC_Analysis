@@ -11,12 +11,12 @@ The pipeline is organized into a series of Jupyter notebooks, each handling a sp
 | Notebook | Description |
 |---|---|
 | `1_FeatureExtraction.ipynb` | Loads plate layout Excel files and OME-Zarr data, estimates thresholds, and extracts features from segmented objects. **Main entry point.** |
-| `1_FeatureLoading.ipynb` | Use *instead of* notebook 1 when features were already computed elsewhere (e.g. by a Fractal task) and are stored as AnnData tables inside the OME-Zarr. Loads and merges them rather than measuring anything. |
+| `1_FeatureLoading.ipynb` | Use *instead of* notebook 1 when features were already computed elsewhere (e.g. by a Fractal task) and are stored as feature tables inside the OME-Zarr (AnnData, Parquet, CSV or JSON). Loads and merges them rather than measuring anything. |
 | `1b_Match1to1.ipynb` | Matches and merges objects between two runs by centroid proximity (e.g. pairing cells with nuclei). |
-| `2_Filtering.ipynb` | Applies QC gates and outlier removal to the extracted feature tables. |
-| `3_QualityControl.ipynb` | Computes outgrowth, normalizes features per group, and generates plate-bias heatmaps. |
+| `2_Filtering.ipynb` | Removes debris, computes outgrowth per well, then removes organoids cut off at the image border and outlier organoids. Every removal is recorded with its reason. |
+| `3_QualityControl.ipynb` | Flags problematic wells, position effects and saturated channels, transforms and normalizes features per group, then checks batch effects, label consistency and phenotypic activity. |
 | `4_DM.ipynb` | Downstream analysis: dimensionality reduction (PCA, diffusion map, UMAP, t-SNE), the features that shape an embedding, clustering, cluster profiles and naming the clusters as phenotypes. Can run on one plate at a time and transfer the phenotype names from an already named plate. |
-| `5_Plotting.ipynb` | Advanced result visualization and figure generation utilities. |
+| `5_Plotting.ipynb` | Work in progress: currently only loads the output of notebook 4. |
 
 Notebooks 2 → 5 each take the `.h5ad` written by the previous one, so run them in order.
 
@@ -29,10 +29,10 @@ Notebooks 2 → 5 each take the `.h5ad` written by the previous one, so run them
 | `Fcts_FE.py` | Feature extraction primitives and experiment setup parsing. |
 | `Fcts_Base.py` | I/O helpers, Excel layout parsing, barcode↔folder resolution, and saving utilities. |
 | `Fcts_DimRed.py` | Dimensionality reduction and clustering methods. |
-| `Fcts_Filtering.py` | Filtering functions and the galleries that show what a filter removed. |
+| `Fcts_Filtering.py` | Filtering functions, the galleries that show what a filter removed, and the outgrowth calculation. |
 | `Fcts_Matching.py` | Matching and merging of datasets. |
 | `Fcts_Plotting.py` | Plotting and visualization utilities. |
-| `Fcts_QC.py` | Quality control, normalization, and plate bias analysis. |
+| `Fcts_QC.py` | Plate, well and staining quality control, feature transformation and normalization, batch-effect and phenotypic-activity checks. |
 
 ---
 
@@ -246,12 +246,13 @@ source              # experiment folder containing the .zarr plate(s) + Layout*.
 analysis_dir        # where results go; None = same as source
 file_ending         # ".zarr" — narrow it to select a subset of plates
 experiment_ID       # free-text label stored on every object
-table_name          # name of the ROI table inside the OME-Zarr (e.g. "organoids_ROI_table")
-label_name          # name of the label image (e.g. "organoids")
+table_name          # name of the ROI table inside the OME-Zarr (e.g. "organoid_ROI_table")
+label_name          # name of the label image (e.g. "organoid")
 ```
 
-`table_name` and `label_name` must match what is actually in your plates. The names are
-printed by `ez_zarr` when a plate is loaded, and a typo surfaces as an empty or missing table.
+`table_name` and `label_name` must match what is actually in your plates. If no layout well of a
+plate has the table, loading stops and lists the tables that plate does contain. To see both the
+table and label names of a well, run `print(ome_zarr_dict["<barcode>"].images[0])` after loading.
 
 **Measurement settings**
 
@@ -271,6 +272,9 @@ distributions plus example crops. Override any of them in the *Manual change* ce
 ```python
 thresholds_to_change = {"R0__DAPI": 1000, "R1__EPCAM": 750}
 ```
+
+List only stains that were estimated, i.e. from rounds in `rounds_to_extract`; any other key stops
+the cell with a `KeyError`.
 
 Every stain in `rounds_to_extract` needs a finite threshold before extraction starts. A missing
 or `NaN` threshold would make each thresholded feature silently zero, so extraction refuses and
@@ -316,7 +320,18 @@ outline (white) drawn on top. Only organoids from wells imaged for that staining
     `thresholds_by_round`, `experiment_setup`, `folders` (the resolved `{barcode: folder}` map),
     `source_dir`, `table_name`, `label_name`, `pixel_spacing`, `pyramid_level`,
     `rounds_to_extract`, `segmentation_round`, `table_dir`, `plot_dir`
-  - `layers` — added by notebook 3: `log1p`, `z_scaled`, `robust_scaled`, `minmax_scaled`
+  - `layers` — added by notebook 3: `transformed` (log1p or Yeo-Johnson, applied to the features in
+    `uns["transformed_features"]`), and `z_scaled`, `robust_scaled`, `minmax_scaled` computed from it
+
+Notebooks 2 to 4 save `2_FeaturesFiltered.h5ad`, `3_QC.h5ad` and `4_DM.h5ad` (`4_DM_<plate>.h5ad`
+for a single plate) to the same folder, append a number if the file exists, and add their results
+to the AnnData:
+
+| Notebook | Main additions |
+|---|---|
+| 2 | `uns`: `removed_organoids` (step and reason per removed organoid), `Outgrowth_DF`, `image_size` |
+| 3 | `layers` as above; `uns`: `well_qc`, `position_effects`, `saturation`, `saturated_features`, `well_positions`, `radial_effects`, `batch_effects`, `label_consistency`, `phenotypic_activity` |
+| 4 | `obsm`: embeddings such as `X_pca` and `X_umap`; `obs`: cluster labels and `phenotype`; `uns`: `feature_selection` |
 
 Each plate's extraction prints how many objects it produced and, if any were dropped, why —
 for example an ROI whose mask is not a single connected component.
@@ -359,8 +374,10 @@ phenotype, so they are kept in `obs` as metadata rather than fed to PCA/UMAP/clu
 | `Stain 'X' is on imaging channel A in mix ... but on channel B in mix ...` | The same stain sits on different channels in two antibody mixes of one round. Thresholds are keyed by stain, so align the channels in the layout. |
 | `declares stain '...' on imaging channel N, but the image has only M channel(s)` | An `Imaging Channel` number in the layout exceeds the channels present. Remember the numbering is 1-based. |
 | `round R image has shape ... but the segmentation-round mask has shape ...` | The rounds are at different pixel sizes or are not registered onto a common grid. |
+| `KeyError` in the *Manual change* cell | `thresholds_to_change` names a round that is not in `rounds_to_extract`, or a stain that round does not have. Remove that entry. |
 | Some wells are skipped | Only wells annotated in **all four** layout sheets are processed. The per-plate summary printed during extraction says how many wells and objects were dropped and why. |
 | Fewer objects than expected | Objects whose mask is not a single connected component are skipped by design. The count appears in the per-plate summary. |
+| `outlier check and its plots skipped` in notebook 2 | The outlier check needs at least 10 organoids per plate and condition. Smaller groups are not assessed and their organoids are kept. |
 | A stain-specific filter removes everything | Objects stained with a different antibody mix have `NaN` for that feature. `filter_organoids_by` keeps them by default (`keep_na=True`); pass `keep_na=False` to drop them deliberately. |
 | `subsample_anndata_geosketch needs the optional 'geosketch' package` | Geometric sketching is not part of the pinned dependency set. Add it with `uv add geosketch`, or use `random_subset_anndata_frac` instead. |
 | Saving `.h5ad` fails with `"dict key is int"` | Something you added to `adata.uns` has non-string dict keys. Convert them to strings before writing; the pipeline's own round-indexed dicts are already converted. |
